@@ -157,6 +157,36 @@ impl<Hidden: AxisName, G: Group> Period<Hidden, G> {
         operand: &Operand<Hidden, G>,
         scale: DmTensor<bf16, Chip, Cluster<Heads>, Reduced<G, Heads, Spread>, m![{ Local }, Head]>,
     ) -> Output<G, Heads, Head, Spread, Local> {
+        self.project_ready_with_row(device, projection, operand, scale, None)
+    }
+
+    pub(crate) fn token_scale<Spread: M>(
+        &self,
+        device: &mut Device,
+    ) -> VrfTensor<f32, Chip, Cl, ResultSlices<G, Spread>, m![Tile % 8]> {
+        // SAFETY: the row digits occupy identical physical positions for Q, K and V; the
+        // remaining slices duplicate the token scale, irrespective of their local head names.
+        let rows = unsafe {
+            self.scale
+                .view()
+                .reshape::<Chip, Cl, ResultSlices<G, Spread>, m![Tile % 8]>()
+        };
+        device
+            .sub
+            .begin(rows)
+            .fetch::<m![1], m![Tile % 8]>()
+            .collect::<m![1], m![Tile % 8]>()
+            .to_vrf()
+    }
+
+    pub(crate) fn project_ready_with_row<Heads: AxisName, Head: AxisName, Spread: M, Local: M>(
+        &self,
+        device: &mut Device,
+        projection: &Prepared<Hidden, Heads, Head>,
+        operand: &Operand<Hidden, G>,
+        scale: DmTensor<bf16, Chip, Cluster<Heads>, Reduced<G, Heads, Spread>, m![{ Local }, Head]>,
+        row: Option<VrfTensor<f32, Chip, Cl, ResultSlices<G, Spread>, m![Tile % 8]>>,
+    ) -> Output<G, Heads, Head, Spread, Local> {
         // SAFETY: the two head-owner digits name the same four physical owners for Q, K and V.
         // Only their labels change; input features and the local output order are untouched.
         let weight = unsafe {
@@ -176,19 +206,7 @@ impl<Hidden: AxisName, G: Group> Period<Hidden, G> {
                 .fetch_cast::<f32>()
                 .collect::<m![{ Local }, Head / 8], m![Head % 8]>()
                 .to_vrf();
-        // SAFETY: the row digits occupy identical physical positions for Q, K and V; the
-        // remaining slices duplicate the token scale, irrespective of their local head names.
-        let rows = unsafe {
-            self.scale
-                .view()
-                .reshape::<Chip, Cl, ResultSlices<G, Spread>, m![Tile % 8]>()
-        };
-        let row: VrfTensor<f32, Chip, Cl, ResultSlices<G, Spread>, m![Tile % 8]> = device
-            .sub
-            .begin(rows)
-            .fetch::<m![1], m![Tile % 8]>()
-            .collect::<m![1], m![Tile % 8]>()
-            .to_vrf();
+        let row = row.unwrap_or_else(|| self.token_scale(device));
         let mut output: DmTensor<
             bf16,
             Chip,

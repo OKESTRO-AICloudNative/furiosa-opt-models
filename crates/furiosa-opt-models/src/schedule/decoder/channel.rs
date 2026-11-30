@@ -139,10 +139,10 @@ fn start(
     if pairs > 0 {
         let staged = qkv::Staged::new(device, &home, tile.start() + tile.rows());
         let first = tile.start() / 256;
-        let mut current = staged.pair(device, first);
-        for pair in 0..pairs {
-            // DMA the next pair before this contraction; both use the same resident QKV weights.
-            let next = staged.pair(device, (first + pair + 1) % (Capacity::SIZE / 256));
+        let mut project_pair = |device: &mut Device,
+                                pair: usize,
+                                current: &qkv::Period<Width, TilePair>,
+                                prepared: Option<(_, _)>| {
             let at = tile.tile::<<TilePair as Group>::Period>(pair);
             let coefficients = crate::Op::forward(
                 &group::ToDm::<TilePair, QueryHeads<S>>(PhantomData),
@@ -152,13 +152,16 @@ fn start(
             if !single && pair + 1 == pairs {
                 super::rows::store::<S>(device, rows.value(), residual, tile);
             }
-            let operand = current.fill(device);
+            let (operand, row) = match prepared {
+                Some((operand, row)) => (operand, Some(row)),
+                None => (current.fill(device), None),
+            };
+            let channels = current.channels(device, &front.query);
+            if last_span && !single && pair + 1 == pairs {
+                output.forward(device, (), &mut (), &mut *projecting);
+            }
             let q: query::Queries<TilePair, QueryHeads<S>, Head> =
-                current.project_with_prefetch(device, &front.query, &operand, |device| {
-                    if last_span && !single && pair + 1 == pairs {
-                        output.forward(device, (), &mut (), &mut *projecting);
-                    }
-                });
+                current.project_ready_with_row(device, &front.query, &operand, channels, row);
             store_period::<TilePair>(
                 device,
                 positions,
@@ -169,7 +172,16 @@ fn start(
                 |device| current.project(device, &front.key, &operand),
                 |device| current.project(device, &front.value, &operand),
             );
-            current = next;
+        };
+        let current = staged.pair(device, first);
+        // A span contains at most two 256-row pairs.
+        if pairs == 2 {
+            let next = staged.pair(device, first + 1);
+            project_pair(device, 0, &current, None);
+            let prepared = (next.fill(device), next.token_scale(device));
+            project_pair(device, 1, &next, Some(prepared));
+        } else {
+            project_pair(device, 0, &current, None);
         }
     }
     if single {
