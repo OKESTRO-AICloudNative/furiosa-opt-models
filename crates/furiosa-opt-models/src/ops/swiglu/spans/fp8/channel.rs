@@ -80,33 +80,6 @@ impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 2>> for GateUpWeights<H,
     }
 }
 
-/// Checkpoint output-major codes, reordered without rounding into contiguous DMA panels.
-fn packed_down<H: AxisName, I: AxisName, const B: usize, const N: usize>(
-    codes: &[f8e4m3],
-    offset: usize,
-) -> HostTensor<f8e4m3, m![{Chip}, {Stored<H, B, N>}]> {
-    const {
-        assert!(I::SIZE == 64 * 224 && H::SIZE.is_multiple_of(8));
-    }
-    let mut packed = Vec::with_capacity(N * 64 * H::SIZE * B);
-    for panel in 0..N {
-        for cluster in 0..2 {
-            for output_owner in 0..8 {
-                for input_owner in 0..32 {
-                    for output in 0..H::SIZE / 8 {
-                        let row = output_owner * (H::SIZE / 8) + output;
-                        let input = (cluster * 32 + input_owner) * 224 + offset + panel * B;
-                        packed.extend_from_slice(
-                            &codes[row * I::SIZE + input..row * I::SIZE + input + B],
-                        );
-                    }
-                }
-            }
-        }
-    }
-    HostTensor::from_vec(packed.repeat(Chip::SIZE))
-}
-
 impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 1>> for DownWeights<H, I> {
     fn load(cx: &mut Context<'_>, projections: Projections<'a, 1>) -> Result<Self, LoadError> {
         let [(codes, scales)] = projections.read(cx, |from, cx| {
@@ -150,28 +123,6 @@ impl<'a, H: AxisName, I: AxisName, R: AxisName, C: AxisName>
     ) -> Self::Output {
         gate_up(device, self, first, normalized, |_| ()).0
     }
-}
-
-/// Queue token scales before packing the normalized rows, and issue the next weight DMA
-/// once slabs 0–2 have accumulated and the final gate and up contractions can hide it.
-pub(crate) fn gate_up<H: AxisName, I: AxisName, R: AxisName, C: AxisName, P>(
-    device: &mut Device,
-    weights: &GateUpWeights<H, I>,
-    first: GateUp<H, I>,
-    normalized: Live<&Owned<H, R>, C>,
-    before_final_slab: impl FnOnce(&mut Device) -> P,
-) -> ((Projection<I, R>, Projection<I, R>), P) {
-    let gate = compute::channel_scales(device, &weights.1, 0);
-    let up = compute::channel_scales(device, &weights.1, 1);
-    let scales = input_scales(device, normalized.value(), normalized.rows());
-    compute::forward(
-        device,
-        &weights.0,
-        first,
-        normalized,
-        true,
-        (|_, _, _| scales, |_| gate, |_| up, before_final_slab),
-    )
 }
 
 impl<H: AxisName, I: AxisName> Op<Begin<()>> for GateUpWeights<H, I> {
@@ -274,6 +225,76 @@ impl<H: AxisName, I: AxisName, R: AxisName, C: AxisName>
     ) -> Self::Output {
         project_down(device, self, (staging, first, second), (|_| (), |_, _| ())).0
     }
+}
+
+pub(crate) type FullPanel<H> = Down<H, Inputs<64>>;
+
+impl<H: AxisName, I: AxisName> Op<&mut FullPanel<H>> for DownWeights<H, I> {
+    type Output = ();
+    fn forward(&self, device: &mut Device, first: &mut FullPanel<H>) {
+        load_down::<H, I, 64>(device, self, 0, first);
+    }
+}
+
+axes![ScratchQuarter = 4];
+type Scratch<I, R> = DmTensor<
+    f8e4m3,
+    Chip,
+    Cluster<I>,
+    Slice<I, R>,
+    m![ScratchQuarter, R % (R / 8), {Symbol<Inputs<32>>} % 32],
+>;
+type Region<R, const Q: usize> =
+    m![ScratchQuarter = {Q} #{!} 4, R % (R / 8), {Symbol<Inputs<32>>} % 32];
+type Codes<R, const B: usize> = m![1 #{!} (128 / {B}), R % (R / 8), {Symbol<Inputs<B>>} % {B}];
+
+/// Checkpoint output-major codes, reordered without rounding into contiguous DMA panels.
+fn packed_down<H: AxisName, I: AxisName, const B: usize, const N: usize>(
+    codes: &[f8e4m3],
+    offset: usize,
+) -> HostTensor<f8e4m3, m![{Chip}, {Stored<H, B, N>}]> {
+    const {
+        assert!(I::SIZE == 64 * 224 && H::SIZE.is_multiple_of(8));
+    }
+    let mut packed = Vec::with_capacity(N * 64 * H::SIZE * B);
+    for panel in 0..N {
+        for cluster in 0..2 {
+            for output_owner in 0..8 {
+                for input_owner in 0..32 {
+                    for output in 0..H::SIZE / 8 {
+                        let row = output_owner * (H::SIZE / 8) + output;
+                        let input = (cluster * 32 + input_owner) * 224 + offset + panel * B;
+                        packed.extend_from_slice(
+                            &codes[row * I::SIZE + input..row * I::SIZE + input + B],
+                        );
+                    }
+                }
+            }
+        }
+    }
+    HostTensor::from_vec(packed.repeat(Chip::SIZE))
+}
+
+/// Queue token scales before packing the normalized rows, and issue the next weight DMA
+/// once slabs 0–2 have accumulated and the final gate and up contractions can hide it.
+pub(crate) fn gate_up<H: AxisName, I: AxisName, R: AxisName, C: AxisName, P>(
+    device: &mut Device,
+    weights: &GateUpWeights<H, I>,
+    first: GateUp<H, I>,
+    normalized: Live<&Owned<H, R>, C>,
+    before_final_slab: impl FnOnce(&mut Device) -> P,
+) -> ((Projection<I, R>, Projection<I, R>), P) {
+    let gate = compute::channel_scales(device, &weights.1, 0);
+    let up = compute::channel_scales(device, &weights.1, 1);
+    let scales = input_scales(device, normalized.value(), normalized.rows());
+    compute::forward(
+        device,
+        &weights.0,
+        first,
+        normalized,
+        true,
+        (|_, _, _| scales, |_| gate, |_| up, before_final_slab),
+    )
 }
 
 /// Down inputs have priority on TDMA. Begin the following front once the tail is queued;
@@ -426,15 +447,6 @@ pub(crate) fn down<H: AxisName, I: AxisName, const B: usize>(
     output
 }
 
-pub(crate) type FullPanel<H> = Down<H, Inputs<64>>;
-
-impl<H: AxisName, I: AxisName> Op<&mut FullPanel<H>> for DownWeights<H, I> {
-    type Output = ();
-    fn forward(&self, device: &mut Device, first: &mut FullPanel<H>) {
-        load_down::<H, I, 64>(device, self, 0, first);
-    }
-}
-
 fn load_down<H: AxisName, I: AxisName, const B: usize>(
     device: &mut Device,
     weights: &DownWeights<H, I>,
@@ -453,17 +465,6 @@ fn load_down<H: AxisName, I: AxisName, const B: usize>(
             .to_dm_view(&mut device.tdma, output.view_mut());
     }
 }
-axes![ScratchQuarter = 4];
-type Scratch<I, R> = DmTensor<
-    f8e4m3,
-    Chip,
-    Cluster<I>,
-    Slice<I, R>,
-    m![ScratchQuarter, R % (R / 8), {Symbol<Inputs<32>>} % 32],
->;
-type Region<R, const Q: usize> =
-    m![ScratchQuarter = {Q} #{!} 4, R % (R / 8), {Symbol<Inputs<32>>} % 32];
-type Codes<R, const B: usize> = m![1 #{!} (128 / {B}), R % (R / 8), {Symbol<Inputs<B>>} % {B}];
 
 /// Two 64-feature SRAM regions alternate between the quantizer and TDMA.
 /// Select the live DMA width once for the entire producer/consumer pipeline.

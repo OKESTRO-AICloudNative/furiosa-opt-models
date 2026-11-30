@@ -7,6 +7,10 @@ use crate::tensor::form::fp8::Channel;
 
 pub type Stored<Hidden, QWidth> = super::Stored<Hidden, QWidth, Channel, bf16>;
 
+axes![Wave = 16];
+pub(super) type DecodePartial<H, Q, R> =
+    DmTensor<bf16, Chip, Cluster<Q>, m![H / 16], m![Wave, H % 16, R / (R / 4), R % 8]>;
+
 /// Select complete eight-row owners statically: the switch fixes their position inside time,
 /// where a runtime prefix is unsupported. Physical owner coordinates and weights stay unchanged.
 pub(super) fn contract<H: AxisName, Q: AxisName, R: AxisName, const G: usize>(
@@ -39,10 +43,6 @@ pub(super) fn contract<H: AxisName, Q: AxisName, R: AxisName, const G: usize>(
             .tile::<m![R / (R / 4)], G,
                 m![R % (R / 4) / 8 = 1 #{!} (R / 32), R / (R / 4) = {G} #{!} 4, R % 8, H % 16]>(0));
 }
-
-axes![Wave = 16];
-pub(super) type DecodePartial<H, Q, R> =
-    DmTensor<bf16, Chip, Cluster<Q>, m![H / 16], m![Wave, H % 16, R / (R / 4), R % 8]>;
 
 /// Fetch weights once, broadcasting the token groups inside contraction time.
 fn decode_tile<H: AxisName, Q: AxisName, R: AxisName, const G: usize, const N: usize>(

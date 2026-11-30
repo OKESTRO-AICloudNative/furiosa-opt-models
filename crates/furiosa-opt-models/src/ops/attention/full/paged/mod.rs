@@ -27,6 +27,8 @@ use gqa::items::Shape;
 use gqa::items::{GroupTile, Tiled};
 pub use gqa::items::{Items, Plan, Tiling};
 
+pub(crate) use {Physical as OPhysical, Slot as OSlot};
+
 mod append;
 pub mod chunks;
 mod gqa {
@@ -144,7 +146,7 @@ pub struct Retained<'a, Reach: AxisName, Heads: AxisName, Head: AxisName> {
 type Rows<Reach, Heads, Groups, Head> = HbmTensor<bf16, Chip, m![Reach, Heads, Groups, Head]>;
 
 axes![Physical = 256, Slot = 2];
-pub(crate) use {Physical as OPhysical, Slot as OSlot};
+
 pub(crate) type SingleRow<Q> = DmTensor<bf16, Chip, m![Q / 2048], m![Physical], m![Slot, Q % 2048]>;
 impl<
     Sequences: AxisName,
