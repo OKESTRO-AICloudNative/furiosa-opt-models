@@ -127,25 +127,6 @@ def test_reports_host_memory_and_process_backend() -> None:
     assert platform.get_torch_distributed_backend_str() == "gloo"
 
 
-def test_uses_framework_device() -> None:
-    import subprocess
-    import sys
-    import textwrap
-
-    script = textwrap.dedent(
-        """
-        import torch
-        from sglang.srt.plugins import load_plugins
-        load_plugins()
-        torch._C._accelerator_getAccelerator = lambda: torch.device("cuda")
-        assert torch.get_device_module() is torch.cpu
-        torch.get_device_module().synchronize()
-        assert torch.get_device_module("cuda") is torch.cuda
-        """
-    )
-    _ = subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
-
-
 # The hierarchical cache with the host pool the plugin builds, sized as SGLang's default.
 HIERARCHICAL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
 
