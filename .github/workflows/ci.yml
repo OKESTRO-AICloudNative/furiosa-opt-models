@@ -43,13 +43,13 @@ jobs:
   test:
     needs: build
     if: >-
-      !cancelled() && needs.build.result != 'failure' &&
+      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     uses: ./.github/workflows/test.yml
 
   bench:
     if: >-
-      !cancelled() && needs.build.result != 'failure' &&
+      !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
       (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
       (github.event.action != 'labeled' || github.event.label.name == 'bench')
     needs: build

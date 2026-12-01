@@ -18,7 +18,7 @@ runs:
             uvx --from huggingface-hub hf download "$(jq -r .id <<< "$model")" "${revision[@]}" "${patterns[@]}"
             reference="$(jq -r '.reference // empty' <<< "$model")"
             if [ -n "$reference" ]; then
-              command -v gh > /dev/null || { sudo apt-get update -qq; sudo apt-get install -yqq gh; }
+              command -v gh > /dev/null || { sudo apt-get -o Acquire::Retries=5 update -qq; sudo apt-get -o Acquire::Retries=5 install -yqq gh; }
               directory="${FURIOSA_OPT_REFERENCES:?}/$reference"
               mkdir -p "$(dirname "$directory")"
               (
