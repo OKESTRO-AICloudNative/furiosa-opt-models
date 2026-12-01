@@ -257,7 +257,7 @@ def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     assert drafted > 0 and accepted >= drafted / 2
 
 
-@pytest.mark.requires("VOCABULARY_SCORES")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_finishes(llm: LLM) -> None:
     """Rejection sampling finishes seeded requests drafted together."""
     _ = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=1))
