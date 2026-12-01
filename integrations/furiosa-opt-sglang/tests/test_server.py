@@ -68,8 +68,6 @@ PENDING = {
     "RedHatAI/Mistral-Nemo-Instruct-2407-FP8": "a Mistral line of FP8 weights and an FP8 cache",
     "unsloth/gemma-4-12b-it-NVFP4": "a Gemma 4 line of NVFP4 weights",
 }
-# Contracts of the engine's scores, which a decoder call does not return yet.
-SCORES = pytest.mark.skip(reason="pending: reads scores, which a decoder call does not return yet")
 
 
 def served(rows: list[dict[str, Any]]) -> list[Any]:
@@ -362,8 +360,6 @@ def assert_close(
 
 @pytest.mark.parametrize("server", served(TEXT), indirect=True)
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("FP8 KV cache")
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
 def test_batch_parity(server: Callable[..., HTTPResponse]) -> None:
     """Prompts batched together answer as each alone does, up to Transformers' greedy tolerance:
     attention rounds a row by the other rows of its call."""
@@ -769,7 +765,6 @@ def test_reloads_reallocated_host_pages(
     ids=lambda row: row["id"],
 )
 @pytest.mark.feature("Prompt embeddings")
-@pytest.mark.skip(reason="pending: a decoder call takes token IDs, not input embeddings")
 def test_embedding_inputs(server: Callable[..., HTTPResponse]) -> None:
     from huggingface_hub import snapshot_download
     from safetensors import safe_open
@@ -819,7 +814,7 @@ def test_chat_completion(server: Callable[..., HTTPResponse]) -> None:
     ids=["overlap", "serial"],
 )
 @pytest.mark.feature("Structured outputs")
-@SCORES
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_follows_grammar(server: Callable[..., HTTPResponse]) -> None:
     """Constrained decoding keeps the answer inside a regex and a JSON schema."""
     params = {"temperature": 0, "max_new_tokens": 16}
@@ -904,7 +899,7 @@ def test_separates_reasoning(server: Callable[..., HTTPResponse]) -> None:
 
 @pytest.mark.parametrize("server", [WATERMARKED], indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Watermarking")
-@SCORES
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
     """SGLang's detector finds the server key in a watermarked answer and not in a plain one."""
     from sglang.srt.sampling.watermarking.detector import WatermarkDetector
@@ -929,7 +924,6 @@ def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
 
 @pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Classification and rewards from a score head")
-@pytest.mark.skip(reason="pending: an SGLang route that reads a score head's calls")
 def test_classifies(server: Callable[..., HTTPResponse]) -> None:
     """Each prompt's label scores equal the checkpoint's score head on its last hidden row, up to
     each BF16 hidden value's weighted relative precision."""
@@ -959,7 +953,7 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
 
 @pytest.mark.parametrize("server", [PROCESSING], indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Custom logits processors")
-@SCORES
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_applies_logit_processor(server: Callable[..., HTTPResponse]) -> None:
     """A request's custom logit processor reaches the step's scores: a disallowed greedy token is
     never chosen, and a request without the processor keeps it."""
@@ -1009,7 +1003,8 @@ def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:
         assert "Paris" in json.load(response)["text"]
 
 
-@SCORES
+@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_and_logprobs(server: Callable[..., HTTPResponse]) -> None:
     with server(
         "/generate",
@@ -1101,7 +1096,7 @@ def test_dimensions_truncate_and_normalize(
 
 @pytest.mark.parametrize("server", RERANKING, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Reranking")
-@SCORES
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_reranking_ranks_relevant_document_first(server: Callable[..., HTTPResponse]) -> None:
     """The relevant document ranks first, and a repeated request, whose prompts the cache holds,
     ranks and scores the documents as the first does, up to rounding."""
