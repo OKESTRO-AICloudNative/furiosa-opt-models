@@ -14,7 +14,6 @@ from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physic
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import (
     CONTRACTS,
-    Capability,
     Refused,
     adapters,
     offload,
@@ -194,9 +193,11 @@ class FuriosaPlatform(Platform):
         from furiosa_opt_vllm.generation import greedy
 
         if isinstance(params, SamplingParams) and not greedy(params):
-            Capability.VOCABULARY_SCORES.require()
+            raise Refused(
+                "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
+            )
         if processed_inputs["type"] == "embeds":
-            Capability.PROMPT_EMBEDDINGS.require()
+            raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")
 
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:
