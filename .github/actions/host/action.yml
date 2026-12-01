@@ -8,4 +8,5 @@ runs:
     - shell: bash
       run: |
         # Host kernels need C/C++; vLLM links libnuma, and OpenCV loads libGL and GLib.
-        sudo apt-get update -qq && sudo apt-get install -yqq gcc g++ libnuma1 libgl1 libglib2.0-0t64
+        sudo apt-get -o Acquire::Retries=5 update -qq
+        sudo apt-get -o Acquire::Retries=5 install -yqq gcc g++ libnuma1 libgl1 libglib2.0-0t64
