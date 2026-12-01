@@ -19,6 +19,7 @@ from signal import SIGKILL, SIGTERM
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
+from integrations.features import features
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -26,8 +27,6 @@ from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from typing_extensions import TypedDict
 from vllm.config.cache import CacheDType
 from vllm.config.model import ConvertOption, ModelDType, RunnerOption
-
-from furiosa_opt_vllm.admission import Capability
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -127,12 +126,12 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    cells = features("vLLM")
     for item in items:
-        for requirement in item.iter_markers("requires"):
-            for name in requirement.args:
-                capability = Capability[name]
-                if not capability.supported:
-                    item.add_marker(pytest.mark.skip(reason=str(capability.refusal)))
+        for mark in item.iter_markers("feature"):
+            support = cells[mark.args[0]]
+            if not support.supported:
+                item.add_marker(pytest.mark.skip(reason=support.reason))
 
 
 @pytest.hookimpl(wrapper=True)

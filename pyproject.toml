@@ -58,7 +58,6 @@ addopts = ["-ra", "--strict-config", "--strict-markers"]
 testpaths = ["integrations"]
 markers = [
     "feature(name): covers the named row of the serving feature support table",
-    "requires(*capabilities): needs capabilities refused by plugin admission",
 ]
 pythonpath = ["."]
 filterwarnings = [
