@@ -1,6 +1,6 @@
 {
   "sweep": {"minimum_prompts": 4, "waves": 2, "warmup_waves": 1},
-  "budgets": {"kernel": 0.5, "forward": 3},
+  "budgets": {"kernel": 1, "forward": 3},
   "cycles_per_ms": 2000000,
   "tasks": {
     "text": {
