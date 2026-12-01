@@ -88,8 +88,9 @@ jobs:
       # rustdoc takes RUSTDOCFLAGS, so it runs the old trait solver; on the next one its auto-trait
       # synthesis aborts until https://github.com/rust-lang/rust/pull/149019. The old solver cannot
       # prove the bounds of the models' BF16 launch impls the engine's reference reaches and then
-      # runs on, so this reference does not gate a pull request until the solver is fixed.
-      - if: matrix.package == 'engine'
+      # runs on, so this reference does not gate a pull request until the solver is fixed; only the
+      # runs that deploy the docs build it, as it takes ten minutes.
+      - if: matrix.package == 'engine' && (github.event_name == 'push' || github.event_name == 'schedule')
         continue-on-error: true
         timeout-minutes: 10
         # The engine's interface is its Python module, so its Rust reference documents internal items.
@@ -107,6 +108,8 @@ jobs:
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):$LD_LIBRARY_PATH"
           cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked
           git diff --exit-code -- crates/furiosa-opt-engine/python
+      - if: ${{ !cancelled() }}
+        run: sccache --show-stats
       - run: tar -I 'gzip -1' -cf products.tar.gz -C products .
       - uses: actions/upload-artifact@v4
         with:
