@@ -7,15 +7,5 @@ runs:
   steps:
     - shell: bash
       run: |
-        # gcc and g++ build vLLM's host sampling kernels and SGLang's NGRAM corpus; vLLM's CPU
-        # extension links libnuma; OpenCV, which vLLM-Omni installs, loads libGL and GLib.
-        packages=(gcc g++ libnuma1 libgl1 libglib2.0-0t64)
-        missing=()
-        for package in "${packages[@]}"; do
-          [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2> /dev/null)" = installed ] ||
-            missing+=("$package")
-        done
-        if [ "${#missing[@]}" -gt 0 ]; then
-          sudo apt-get update -qq
-          sudo apt-get install -yqq "${missing[@]}"
-        fi
+        # Host kernels need C/C++; vLLM links libnuma, and OpenCV loads libGL and GLib.
+        sudo apt-get update -qq && sudo apt-get install -yqq gcc g++ libnuma1 libgl1 libglib2.0-0t64
