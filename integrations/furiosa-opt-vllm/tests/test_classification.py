@@ -70,7 +70,6 @@ def raw(llm: LLM, prompts: list[str]) -> tuple[torch.Tensor, list[list[int]]]:
 
 
 @pytest.mark.feature("Classification and rewards from a score head")
-@pytest.mark.requires("SCORE_HEAD")
 def test_matches_transformers(llm: LLM, reference: Reference) -> None:
     import torch
 
@@ -80,7 +79,7 @@ def test_matches_transformers(llm: LLM, reference: Reference) -> None:
         reference.check(actual, rows)
 
 
-@pytest.mark.requires("SCORE_HEAD")
+@pytest.mark.feature("Classification and rewards from a score head")
 def test_activates_scores(llm: LLM) -> None:
     import torch
 
@@ -90,7 +89,7 @@ def test_activates_scores(llm: LLM) -> None:
     torch.testing.assert_close(probs, torch.sigmoid(scores))
 
 
-@pytest.mark.requires("SCORE_HEAD")
+@pytest.mark.feature("Classification and rewards from a score head")
 def test_ignores_batching(llm: LLM) -> None:
     import torch
     from vllm import PoolingParams
@@ -108,7 +107,7 @@ def test_ignores_batching(llm: LLM) -> None:
     torch.testing.assert_close(repeated[0].outputs.data[None], first, atol=0, rtol=0)
 
 
-@pytest.mark.requires("SCORE_HEAD")
+@pytest.mark.feature("Classification and rewards from a score head")
 def test_scores_pairs(llm: LLM, reference: Reference) -> None:
     import torch
     from vllm import PoolingParams
@@ -124,7 +123,7 @@ def test_scores_pairs(llm: LLM, reference: Reference) -> None:
     torch.testing.assert_close(activated, torch.sigmoid(actual))
 
 
-@pytest.mark.requires("SCORE_HEAD")
+@pytest.mark.feature("Classification and rewards from a score head")
 def test_matches_offline(llm: LLM, server: str, row: Row) -> None:
     import torch
     from vllm.entrypoints.pooling.classify.protocol import (
