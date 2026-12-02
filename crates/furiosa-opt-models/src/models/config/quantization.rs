@@ -800,13 +800,13 @@ mod tests {
                 &compressed,
                 &[group[0], group[1], "weights", "strategy"][..],
                 json!("channel"),
-                "found \"channel\", compiled \"block\"",
+                "config_groups.FP8_BLOCK.weights.strategy: found \"channel\", compiled \"block\"",
             ),
             (
                 &compressed,
                 &[group[0], group[1], "weights", "dynamic"][..],
                 json!(true),
-                "found true, compiled false",
+                "config_groups.FP8_BLOCK.weights.dynamic: found true, compiled false",
             ),
             (
                 &compressed,
@@ -818,13 +818,13 @@ mod tests {
                 &compressed,
                 &[group[0], group[1], "weights", "block_structure"][..],
                 json!([128, 64]),
-                "found 64, compiled 128",
+                "config_groups.FP8_BLOCK.weights.block_structure[1]: found 64, compiled 128",
             ),
             (
                 &compressed,
                 &[group[0], group[1], "weights", "scale_dtype"][..],
                 json!("float8"),
-                "found a value, compiled none",
+                "config_groups.FP8_BLOCK.weights.scale_dtype: found a value, compiled none",
             ),
             (
                 &compressed,
@@ -836,13 +836,13 @@ mod tests {
                 &compressed,
                 &[group[0], group[1], "input_activations", "group_size"][..],
                 json!(64),
-                "found 64, compiled 128",
+                "config_groups.FP8_BLOCK.input_activations.group_size: found 64, compiled 128",
             ),
             (
                 &compressed,
                 &[group[0], group[1], "input_activations", "strategy"][..],
                 json!("token"),
-                "found \"token\", compiled \"group\"",
+                "config_groups.FP8_BLOCK.input_activations.strategy: found \"token\", compiled \"group\"",
             ),
             (
                 &compressed,
@@ -965,7 +965,7 @@ mod tests {
             (
                 "/quant_method",
                 json!("compressed-tensors"),
-                "found 16, compiled 128",
+                "found a value, compiled none",
             ),
             (
                 "/config_groups/group_0/weights/num_bits",
