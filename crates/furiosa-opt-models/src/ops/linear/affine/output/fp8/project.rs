@@ -263,8 +263,11 @@ where
                         ),
                     );
                 }
-                let scales =
-                    Op::forward(&scale::Gather::<m![8]>(PhantomData), &mut *context, &scales);
+                let scales = Op::forward(
+                    &scale::Gather::<m![16]>(PhantomData),
+                    &mut *context,
+                    &scales,
+                );
                 let partial = Op::forward(
                     &scale::Rescale,
                     &mut *context,

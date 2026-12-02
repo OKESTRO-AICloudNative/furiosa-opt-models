@@ -1,6 +1,20 @@
 use super::*;
 use crate::ops::normalization::span;
 
+type Operand<H, I, Rows, Fill, const W: usize, const B: usize, const G: usize> = TrfTensor<
+    f8e4m3,
+    Chip,
+    Cluster<I>,
+    DownSlice<H, I>,
+    RowLanes<Rows>,
+    m![
+        { Fill } % { W } / 32,
+        { Fill } / { W },
+        DownGroups = { G },
+        I % { B }
+    ],
+>;
+
 /// A down panel's row scales, fetched into the VRF of every feature block.
 pub(super) type ChannelScales<Hidden, Intermediate> =
     VrfTensor<f32, Chip, Cluster<Intermediate>, m![Hidden / 16], m![Hidden % 16]>;

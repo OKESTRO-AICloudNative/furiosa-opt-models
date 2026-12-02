@@ -63,7 +63,7 @@ type Spread<I, Rows, E> =
     DmTensor<E, Chip, Cluster<I>, Slice<I, Rows>, m![Panels, Rows % (Rows / 8), I % 64]>;
 type Scale<H, I, Rows> = DmTensor<bf16, Chip, Cluster<I>, m![H / 16], m![Rows]>;
 type RowLanes<Rows> = mapping::Rows<Rows>::Lanes;
-type Operand<H, I, Rows, Fill, const W: usize, const B: usize = 64, const G: usize = 4> = TrfTensor<
+type Operand<H, I, Rows, Fill, const W: usize> = TrfTensor<
     f8e4m3,
     Chip,
     Cluster<I>,
@@ -72,8 +72,8 @@ type Operand<H, I, Rows, Fill, const W: usize, const B: usize = 64, const G: usi
     m![
         { Fill } % { W } / 32,
         { Fill } / { W },
-        DownGroups = { G },
-        I % { B }
+        Rows % 32 / 8,
+        I % 64
     ],
 >;
 pub(crate) type Chunks<I, Rows> = m![{ Cluster<I> }, I % (I / 2) / 64, Rows, I % 64];
