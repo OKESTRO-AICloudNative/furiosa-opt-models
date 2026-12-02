@@ -19,6 +19,7 @@ from signal import SIGKILL, SIGTERM
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NotRequired, Required, TypeVar
 
 import pytest
+from integrations.features import features
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -101,6 +102,7 @@ class Options(TypedDict, total=False):
     runner: RunnerOption
     convert: ConvertOption
     dtype: ModelDType
+    enable_prefix_caching: bool
     generation_config: str
     hf_overrides: dict[str, JsonValue]
     chat_template: str
@@ -121,6 +123,15 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if "row" in metafunc.fixturenames:
         rows = [row for row in INVENTORY["models"] if row["task"] == metafunc.module.TASK]
         metafunc.parametrize("row", rows, ids=[row["id"] for row in rows], scope="module")
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    cells = features("vLLM")
+    for item in items:
+        for mark in item.iter_markers("feature"):
+            support = cells[mark.args[0]]
+            if not support.supported:
+                item.add_marker(pytest.mark.skip(reason=support.reason))
 
 
 @pytest.hookimpl(wrapper=True)
@@ -144,10 +155,15 @@ def flags(row: Row) -> list[str]:
 
 @pytest.fixture(scope="module")
 def options(row: Row, flags: list[str]) -> Options:
+    return parse_options(row, flags)
+
+
+def parse_options(row: Row, flags: list[str]) -> Options:
     """`LLM` keyword arguments equal to the row's documented `vllm serve` command.
 
     Values parse as JSON where they are JSON, as vLLM parses numbers and `--hf-overrides`; a flag
-    without a value is `True`; `{checkpoint}/<file>` is that file of the downloaded checkpoint.
+    without a value is `True`, or `False` for `--no-X`.
+    `{checkpoint}/<file>` resolves a checkpoint file.
     """
     from huggingface_hub import hf_hub_download
 
@@ -155,8 +171,9 @@ def options(row: Row, flags: list[str]) -> Options:
     name = ""
     for flag in flags:
         if flag.startswith("--"):
-            name = flag.removeprefix("--").replace("-", "_")
-            arguments[name] = True
+            positive = not flag.startswith("--no-")
+            name = flag.removeprefix("--").removeprefix("no-").replace("-", "_")
+            arguments[name] = positive
             continue
         if flag.startswith("{checkpoint}/"):
             flag = hf_hub_download(row["id"], flag.removeprefix("{checkpoint}/"))

@@ -3,12 +3,14 @@
 use super::*;
 use crate::Op;
 use crate::tensor::form::fp8::Rows;
-pub(crate) use project::Landed;
 pub(crate) use to_dm::ToDm;
 
 pub use quantize::Tokens;
 
+pub(crate) use channel_project::Landed;
+
 pub mod channel;
+mod channel_project;
 mod contract;
 mod project;
 mod quantize;

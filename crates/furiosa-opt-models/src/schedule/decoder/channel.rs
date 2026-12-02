@@ -2,14 +2,11 @@
 //! QKV consumes one shared activation operand; native down panels retain the 32-feature tail.
 
 use super::{Decoder, Tokenwise};
-use crate::models::decoder::attention::{
-    Geometry, Head, KvHeads,
-    llama::fp8,
-    qwen3::{QueryHeads, launch},
-};
+use crate::Begin;
+use crate::models::decoder::attention::{Geometry, Head, KvHeads, llama::fp8, qwen3::QueryHeads};
 use crate::models::decoder::form::TokenScaled;
+use crate::models::decoder::launch;
 use crate::modules::attention::{Attention, Positioned, Projection};
-use crate::modules::generic::schedule::{Begin, Fill, Spill};
 use crate::modules::language::{Backbone, Call};
 use crate::modules::residual::Residual;
 use crate::ops::attention::full::paged::Retained;
@@ -25,21 +22,38 @@ use crate::ops::rotary::{self, group};
 use crate::ops::swiglu::spans::fp8::channel as mlp;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::Live;
+use crate::tensor::live::{Fill, Spill};
 use crate::{Module, Sequential, Then};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
 
 type S = fp8::Size;
 type Width = super::Width<S>;
-type Queries = super::Queries<S>;
+type Queries = <S as Geometry>::Queries;
 type Intermediate = <S as Geometry>::Intermediate;
 type Capacity = super::Capacity<S>;
-type Layer = super::Layer<TokenScaled, S>;
+type Layer = super::Catalog<TokenScaled, S>;
 type Rows = super::Rows<S>;
-type Stored = super::Stored<S>;
-type Places = super::Places<S>;
+struct Stored {
+    queries: super::QueryRows<S>,
+    retained: (super::KeyRows<S>, super::KeyRows<S>),
+}
+struct Places {
+    stored: Stored,
+    attended: super::Attended<S>,
+}
 type FinalNorm = super::FinalNorm<S>;
-type Launched<'c, 'a> = super::Launched<'c, 'a, S>;
+#[derive(Clone, Copy)]
+struct Launched<'c, 'a> {
+    call: super::Launched<'c, 'a, S>,
+    live: Live<(), Capacity>,
+}
+impl<'c, 'a> core::ops::Deref for Launched<'c, 'a> {
+    type Target = super::Launched<'c, 'a, S>;
+    fn deref(&self) -> &Self::Target {
+        &self.call
+    }
+}
 type Projecting = crate::ops::linear::output::fp8::Landed<Width, Queries, Span, f32, bf16>;
 type FullPanel = mlp::FullPanel<Width>;
 type RawRow = crate::ops::attention::full::paged::SingleRow<Queries>;
@@ -188,7 +202,7 @@ fn start(
         let at = tile.tile::<Tile>(2 * pairs);
         let groups = at.rows().div_ceil(8);
         let input = crate::Op::forward(
-            &query::fp8::ToDm::<Tiles<1>, true>(PhantomData),
+            &query::fp8::ToDm::<Tiles<1>>(PhantomData),
             device,
             (&home, (at.start(), Tile::SIZE), groups),
         );
@@ -423,8 +437,12 @@ impl<'l, 'c, 'a, 'p, 's> Module<(Output<'p>, &'s Rows), Launched<'c, 'a>, &'s At
 /// layer's stores over every tile, then each layer attended and, tile by tile, its work up to the
 /// next layer's store or the head, from whose rows the selected rows' tokens are read. Generic in
 /// its env, so only the launches that run it compile it.
-impl<'m, 'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, S>, Env, launch::State<'s, 'b, S>>
-    for Decoder<&'m launch::Model<S, TokenScaled>>
+impl<'m, 'i, 'a, 's, 'b, Env>
+    Module<
+        &'i mut launch::Input<'a, S>,
+        Env,
+        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+    > for Decoder<&'m launch::Model<S, TokenScaled>>
 {
     type Output = ();
 
@@ -432,23 +450,22 @@ impl<'m, 'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, S>, Env, launch::
         &self,
         device: &mut Device,
         _: Env,
-        state: launch::State<'s, 'b, S>,
+        state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
         input: &'i mut launch::Input<'a, S>,
     ) {
         const LAYERS: usize = <S as Geometry>::LAYERS;
         let causal = self.0;
         let live = Live::<(), Capacity>::read(&input.count);
         let context =
-            causal
-                .model
-                .rotary_emb
-                .forward(&mut *device, (), &mut (), (live, &mut input.cache));
-        let call = Call {
-            context: &context,
-            tokens: &input.tokens,
+            crate::Op::forward(&causal.model.rotary_emb, device, (live, &mut input.cache));
+        let call = Launched {
+            call: Call {
+                context: &context,
+                tokens: &input.tokens,
+            },
             live,
         };
-        let (((embedded, blocks), ()), tokens) = state;
+        let (((embedded, (blocks, _)), ()), tokens) = state;
         let range = blocks.tokens.len() / LAYERS;
         let Then(Backbone { embedding, body }, norm) = &causal.model.body;
         let launch = embedding::Launch {
@@ -513,7 +530,7 @@ impl<'m, 'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, S>, Env, launch::
             .0
             .output
             .forward(device, (), &mut (), Begin(empty));
-        super::run::<S, _, _>(
+        run(
             device,
             live,
             LAYERS,
@@ -569,8 +586,12 @@ impl<'m, 'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, S>, Env, launch::
 }
 
 /// Native channel-scaled FP8 Llama 3.1's launch runs its catalog model by the decoder family's loops.
-impl<'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, S>, Env, launch::State<'s, 'b, S>>
-    for fp8::ForCausalLM
+impl<'i, 'a, 's, 'b, Env>
+    Module<
+        &'i mut launch::Input<'a, S>,
+        Env,
+        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+    > for fp8::ForCausalLM
 {
     type Output = ();
 
@@ -578,9 +599,56 @@ impl<'i, 'a, 's, 'b, Env> Module<&'i mut launch::Input<'a, S>, Env, launch::Stat
         &self,
         device: &mut Device,
         env: Env,
-        state: launch::State<'s, 'b, S>,
+        state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
         input: &'i mut launch::Input<'a, S>,
     ) {
         Decoder(&self.model).forward(device, env, state, input)
     }
+}
+
+fn run<P, A>(
+    device: &mut Device,
+    live: Live<(), Capacity>,
+    layers: usize,
+    ahead: &mut A,
+    (mut first, mut attend, mut step, mut last, read): (
+        impl FnMut(&mut Device, Live<(), Capacity>, &mut Stored, &mut Rows, &mut A),
+        impl FnMut(&mut Device, usize, &mut Places) -> P,
+        impl FnMut(&mut Device, usize, super::Output<'_, S, P>, &mut Rows, &mut Stored, &mut A),
+        impl FnMut(&mut Device, super::Output<'_, S, P>, &Rows, &mut A) -> super::RowTile<S>,
+        impl FnOnce(&mut Device, &Rows),
+    ),
+) {
+    let spans = live.count::<Span>();
+    let mut places = Places {
+        stored: Stored {
+            queries: HbmTensor::new(),
+            retained: (HbmTensor::new(), HbmTensor::new()),
+        },
+        attended: super::Attended(HbmTensor::new()),
+    };
+    let mut input = Rows::new();
+    for span in 0..spans {
+        let tile = live.tile::<Span>(span);
+        first(device, tile, &mut places.stored, &mut input, ahead);
+    }
+    for index in 0..layers - 1 {
+        let mut projecting = attend(device, index, &mut places);
+        // Attention has consumed the stored Q/K/V. Each span reads its residual before
+        // overwriting the same rows for the next layer.
+        for span in 0..spans {
+            let tile = live.tile::<Span>(span);
+            let output = (tile.with(&places.attended), &mut projecting);
+            step(device, index, output, &mut input, &mut places.stored, ahead);
+        }
+    }
+    let mut projecting = attend(device, layers - 1, &mut places);
+    let mut head = Rows::new();
+    for span in 0..spans {
+        let tile = live.tile::<Span>(span);
+        let output = (tile.with(&places.attended), &mut projecting);
+        let rows = last(device, output, &input, ahead);
+        head.spill(device, rows.value(), tile);
+    }
+    read(device, &head);
 }

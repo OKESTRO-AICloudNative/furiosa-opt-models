@@ -3,14 +3,11 @@
 
 use crate::load::{Checkpoint, Load, LoadError};
 use crate::models::config::{Exclusion, Exclusions, Scheme, compiled, decoder, scaling::Spectrum};
-use crate::models::decoder::attention::{
-    Geometry, Head, KvHeads,
-    qwen3::{self, launch},
-};
-use crate::models::decoder::form::TokenScaled;
+use crate::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
+use crate::models::decoder::{form::TokenScaled, launch};
 use crate::models::{Class, Family, Implements};
 use crate::specialize::attention::Decode;
-use crate::tensor::{axis, memory::Memory};
+use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -52,14 +49,10 @@ impl Geometry for Size {
 impl Decode for Size {
     type Rows = <Original as Decode>::Rows;
     type Windows = <Original as Decode>::Windows;
-    type Width = <Original as Decode>::Width;
-    type Packed = <Original as Decode>::Packed;
-    type Work = <Original as Decode>::Work;
     type Capacity = <Original as Decode>::Capacity;
     type Reach = <Original as Decode>::Reach;
     type Sequences = <Original as Decode>::Sequences;
     type Slots = <Original as Decode>::Slots;
-    type Positions = axis::Rows<131072>;
 }
 impl Family for Size {
     type Hf = decoder::Config<Spectrum>;
@@ -131,6 +124,5 @@ impl Implements for ForCausalLM {
 }
 
 impl qwen3::Front for Size {
-    type Heads<Projection, Norm> = Projection;
     type HeadNorm<Norm> = ();
 }

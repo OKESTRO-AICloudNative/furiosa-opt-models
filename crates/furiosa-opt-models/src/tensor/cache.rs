@@ -36,37 +36,23 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
     /// Maximum block count whose byte offsets fit the device's signed index range.
     pub const MAX_BLOCKS: usize = (i32::MAX as usize + 1) / Self::BLOCK_STRIDE as usize;
 
-    /// One layer's blocks, addressed from entry zero.
-    pub fn from_buffer(buffer: Buffer) -> io::Result<Self> {
-        Self::from_buffers([buffer])
-    }
-
-    /// Consecutive layer storages split into blocks, one layer's after another; refuse a partial or
+    /// The layers' storages split into blocks, one layer's after another; refuse a partial or
     /// unaligned block, layers of unequal blocks, or more blocks a layer than signed byte offsets
     /// reach.
     pub fn from_buffers(layers: impl IntoIterator<Item = Buffer>) -> io::Result<Self> {
+        let layers = (layers.into_iter())
+            .map(|layer| blocks(layer, Self::BLOCK_STRIDE as usize))
+            .collect::<io::Result<Vec<Vec<_>>>>()?;
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        let mut layers = layers.into_iter().peekable();
-        let size = layers.peek().map_or(0, Buffer::size);
-        if size / Self::BLOCK_STRIDE as usize > Self::MAX_BLOCKS {
+        let entries = layers.first().map_or(0, Vec::len);
+        if layers.iter().any(|layer| layer.len() != entries) {
+            return Err(invalid("cache layers hold unequal blocks"));
+        }
+        if entries > Self::MAX_BLOCKS {
             return Err(invalid("cache blocks exceed signed byte offsets"));
         }
-        let mut next = layers.peek().map_or(0, Buffer::addr);
-        let mut tokens = Vec::new();
-        for layer in layers {
-            if layer.size() != size {
-                return Err(invalid("cache layers hold unequal blocks"));
-            }
-            if layer.addr() != next {
-                return Err(invalid("cache layers must be consecutive for indexed DMA"));
-            }
-            next = layer.addr() + size;
-            tokens.extend(blocks::<
-                HbmTensor<D, Chips, m![Block, KeyValue, Heads, Dimension]>,
-            >(layer, Self::BLOCK_STRIDE as usize)?);
-        }
         Ok(Self {
-            tokens: tokens.into_iter().collect(),
+            tokens: layers.into_iter().flatten().collect(),
         })
     }
 }

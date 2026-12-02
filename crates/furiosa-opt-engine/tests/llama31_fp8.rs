@@ -13,10 +13,9 @@ const PROMPT: [i32; 27] = [
     128000, 644, 1257, 25, 16644, 264, 3566, 2778, 3319, 11, 17622, 9959, 47869, 430, 4320, 279,
     3319, 198, 2929, 25, 3923, 374, 279, 6864, 315, 5734, 30,
 ];
-/// Independent PyTorch W8A8 calculation: the frozen vLLM v0.8.4 token quantizer and the
-/// specified BF16 O/MLP partial-storage boundaries. A full FP32 dot-product oracle differs;
-/// these are not a recording of this engine's output or an upstream CUDA execution.
-const CONTINUATION: [i32; 8] = [720, 12465, 425, 25, 27647, 374, 279, 6864];
+/// Independent PyTorch W8A8 reference using the frozen vLLM v0.8.4 token quantizer,
+/// FP32 attention scores through softmax, and BF16 O/MLP partial-storage boundaries.
+const CONTINUATION: [i32; 8] = [720, 12465, 425, 220, 16, 25, 27647, 374];
 
 fn checkpoint() -> Checkpoint {
     let output = Command::new("uvx")

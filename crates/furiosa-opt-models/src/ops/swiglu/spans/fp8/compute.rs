@@ -5,9 +5,7 @@ use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
 /// A panel's contraction over the live waves, each wave's TRF fill one wave ahead.
-pub(super) struct Sweep {
-    compact: bool,
-}
+pub(super) struct Sweep;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
     Op<(
@@ -31,16 +29,12 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             (usize, usize),
         ),
     ) -> Self::Output {
-        if self.compact && rows <= 16 {
-            short_single(context, weight, input, panel, output, term, rows);
-            return first;
-        }
         let mut current = first;
         for wave in 0..live {
             let next = (wave + 5 - live) / 4;
             let filled = Fill.forward(&mut *context, (input, (panel, wave + 1 - next * live)));
             Contract.forward(
-                context,
+                &mut *context,
                 ((weight, &current), (&mut *output, term, wave), rows),
             );
             current = filled;
@@ -71,10 +65,6 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             (usize, usize),
         ),
     ) -> Self::Output {
-        if self.compact && rows <= 16 {
-            short_pair(context, weight, input, panel, output, rows);
-            return first;
-        }
         let mut current = first;
         for wave in 0..live {
             let next = (wave + 5 - live) / 4;
@@ -82,20 +72,161 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
                 &mut *context,
                 (input, (panel + next, wave + 1 - next * live)),
             );
-            Contract.forward(context, ((weight, &current), (&mut *output, wave), rows));
+            Contract.forward(
+                &mut *context,
+                ((weight, &current), (&mut *output, wave), rows),
+            );
             current = filled;
         }
         current
     }
 }
 
-/// The gate and up projections of a span's live rows: its rows as E4M3 by their row scales, each
-/// pair of 1024-input weight panels contracted with them in turn, the next pair landing during the
-/// current one's contraction, and the channel scales applied to the summed panels. A pair's
-/// partial sums are added as soon as the next pair's are, so at most two of them are held.
+/// A span's gate and up projections contracted up to their last pair: the rows quantized as the
+/// contractions read them, the first three pairs' summed partial sums, the last pair landed, and
+/// the row and channel scales the sums take.
+pub struct Contracted<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName> {
+    quantized: Input<Hidden, Intermediate, Rows>,
+    lanes: Lanes<Hidden, Intermediate, Rows>,
+    sums: Both<Intermediate, Rows>,
+    last: (Panel<Hidden, Intermediate>, Panel<Hidden, Intermediate>),
+    scale: RowScale<Intermediate, Rows>,
+    channels: (Channels<Intermediate, Rows>, Channels<Intermediate, Rows>),
+    waves: (usize, usize),
+}
+
+/// The gate and up projections of a span's live rows begun: its rows as E4M3 by their row scales,
+/// each pair of 1024-input weight panels but the last contracted with them in turn, the next pair
+/// landing during the current one's contraction. The channel scales land first and the last pair
+/// right behind the third, so the next step lands nothing and what lands between the steps delays
+/// none of its inputs.
+impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
+    Op<
+        Begin<(
+            GateUp<Hidden, Intermediate>,
+            Live<&'t Owned<Hidden, Rows>, Capacity>,
+        )>,
+    > for GateUpWeights<Hidden, Intermediate>
+{
+    type Output = Contracted<Hidden, Intermediate, Rows>;
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        Begin((first, normalized)): Begin<(
+            GateUp<Hidden, Intermediate>,
+            Live<&'t Owned<Hidden, Rows>, Capacity>,
+        )>,
+    ) -> Self::Output {
+        const { assert!(Hidden::SIZE / 1024 == 4, "written for four passes") };
+        let waves = (normalized.count::<axis::Rows<128>>(), normalized.rows());
+        let (live, rows) = waves;
+        let normalized = *normalized.value();
+        let channels = |context: &mut Device, term: usize| -> Channels<Intermediate, Rows> {
+            self.1
+                .view()
+                .tile::<m![Term], 1, m![Term = 1 # 2, Intermediate]>(term)
+                .to_dm(&mut context.tdma)
+        };
+        let channels = (channels(context, 0), channels(context, 1));
+        // The row scales' pass runs before the rows' store, which queues behind the first pair's
+        // transfer.
+        let scales = InputScales.forward(&mut *context, normalized);
+        let packed =
+            gate::Pack::<Rows, Hidden, _, _>(PhantomData).forward(&mut *context, normalized.view());
+        let stored = gate::Store.forward(&mut *context, (&packed, (live, rows)));
+        let scales: DmTensor<
+            bf16,
+            Chip,
+            Cluster<Intermediate>,
+            Slice<Intermediate, Rows>,
+            m![Rows % (Rows / 8)],
+        > = scales.to_dm(&mut context.tdma);
+        let input =
+            Tiles::<Intermediate>(PhantomData).forward(&mut *context, (&stored, (live, rows)));
+        let pair = |context: &mut Device, panel: usize| -> GateUp<Hidden, Intermediate> {
+            self.forward(context, Begin(panel))
+        };
+        let second = pair(context, 1);
+        let scale = FetchRows.forward(&mut *context, scales.view());
+        // SAFETY: both partitions copy rows over the outer digit and keep rows in the inner digit.
+        let scales = unsafe {
+            scales.reshape::<Chip, Cluster<Intermediate>,
+                m![Hidden % 1024 / 32, Rows / (Rows / 8)], m![Rows % (Rows / 8)]>()
+        };
+        let tiles = [
+            FetchTile.forward(&mut *context, (&scales, 0)),
+            FetchTile.forward(&mut *context, (&scales, 1)),
+            FetchTile.forward(&mut *context, (&scales, 2)),
+            FetchTile.forward(&mut *context, (&scales, 3)),
+        ];
+        let mut first_tile = Input::<Hidden, Intermediate, Rows>::new();
+        Quantize.forward(&mut *context, (&input[0], (&tiles[0], 0), &mut first_tile));
+        let l = Fill.forward(&mut *context, (&first_tile, (0, 0)));
+        let mut quantized = Input::<Hidden, Intermediate, Rows>::new();
+        #[unroll]
+        for wave in 0..4 {
+            Quantize.forward(
+                &mut *context,
+                (&input[wave], (&tiles[wave], wave), &mut quantized),
+            );
+        }
+        let panel = |context: &mut Device, term: usize| -> Panel<Hidden, Intermediate> {
+            self.0
+                .view()
+                .tile::<m![Term], 1, m![Term = 1 # 2, Hidden / 1024,
+                    Intermediate / (Intermediate / 64), Hidden % 1024 / 128,
+                    { Out<Intermediate> }, Hidden % 128]>(term)
+                .tile::<m![Hidden / 1024], 1, m![Term = 1 # 2,
+                    Hidden / 1024 = 1 # (Hidden / 1024), Intermediate / (Intermediate / 64),
+                    Hidden % 1024 / 128, { Out<Intermediate> }, Hidden % 128]>(
+                    const { Hidden::SIZE / 1024 - 1 },
+                )
+                .to_dm(&mut context.tdma)
+        };
+        let add = |context: &mut Device,
+                   (left, right): (&Both<Intermediate, Rows>, &Both<Intermediate, Rows>)|
+         -> Both<Intermediate, Rows> {
+            let mut sums: Both<Intermediate, Rows> = DmTensor::new();
+            Add::of::<
+                m![Rows % (Rows / 8), Term],
+                m![{ Out<Intermediate> } / 8],
+                m![{ Out<Intermediate> } % 8],
+                Side,
+                _,
+                _,
+                _,
+                _,
+            >(&mut *context, (left, right))
+            .commit_view(sums.view_mut());
+            sums
+        };
+        let mut b0: Both<Intermediate, Rows> = DmTensor::new();
+        let l = Sweep.forward(&mut *context, (&quantized, &first, &mut b0, (0, l), waves));
+        let third = pair(context, 2);
+        let mut b1: Both<Intermediate, Rows> = DmTensor::new();
+        let l = Sweep.forward(&mut *context, (&quantized, &second, &mut b1, (1, l), waves));
+        let last = (panel(context, 0), panel(context, 1));
+        let sums = add(context, (&b0, &b1));
+        let mut b2: Both<Intermediate, Rows> = DmTensor::new();
+        let lanes = Sweep.forward(&mut *context, (&quantized, &third, &mut b2, (2, l), waves));
+        Contracted {
+            sums: add(context, (&sums, &b2)),
+            quantized,
+            lanes,
+            last,
+            scale,
+            channels,
+            waves,
+        }
+    }
+}
+
+/// The begun projections' last pair contracted and each term's summed panels scaled by the row
+/// and channel scales.
 impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
     Op<(
-        GateUp<Hidden, Intermediate>,
+        Contracted<Hidden, Intermediate, Rows>,
         Live<&'t Owned<Hidden, Rows>, Capacity>,
     )> for GateUpWeights<Hidden, Intermediate>
 {
@@ -107,179 +238,35 @@ impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: Axi
     fn forward(
         &self,
         context: &mut Device,
-        (first, normalized): (
-            GateUp<Hidden, Intermediate>,
+        (contracted, _): (
+            Contracted<Hidden, Intermediate, Rows>,
             Live<&'t Owned<Hidden, Rows>, Capacity>,
         ),
     ) -> Self::Output {
-        forward(
-            context,
-            &self.0,
-            first,
-            normalized,
-            false,
-            (
-                |context, normalized, _| InputScales.forward(context, normalized),
-                |device| channel_scales(device, &self.1, 0),
-                |device| channel_scales(device, &self.1, 1),
-                |_| (),
-            ),
-        )
-        .0
+        let Contracted {
+            quantized,
+            lanes,
+            sums,
+            last: (g3, u3),
+            scale,
+            channels,
+            waves,
+        } = contracted;
+        let mut b3: Both<Intermediate, Rows> = DmTensor::new();
+        let lanes = Sweep.forward(
+            &mut *context,
+            (&quantized, &g3, (&mut b3, 0), (3, lanes), waves),
+        );
+        let channel = FetchChannels.forward(&mut *context, &channels.0);
+        let terms = ((&sums, &b3, 0), (&scale, &channel), waves.1);
+        let gate = Combine.forward(&mut *context, terms);
+        Sweep.forward(
+            &mut *context,
+            (&quantized, &u3, (&mut b3, 1), (3, lanes), waves),
+        );
+        let channel = FetchChannels.forward(&mut *context, &channels.1);
+        let terms = ((&sums, &b3, 1), (&scale, &channel), waves.1);
+        let up = Combine.forward(&mut *context, terms);
+        (gate, up)
     }
-}
-
-pub(super) fn channel_scales<I: AxisName, R: AxisName, S: MaterializableScalar>(
-    device: &mut Device,
-    weights: &HbmTensor<S, Chip, m![Term, I]>,
-    term: usize,
-) -> Channels<I, R, S> {
-    weights
-        .view()
-        .tile::<m![Term], 1, m![Term = 1 # 2, I]>(term)
-        .to_dm(&mut device.tdma)
-}
-
-/// The shared slab schedule, with an optional compact contraction for token-scaled inputs.
-pub(super) fn forward<
-    Hidden: AxisName,
-    Intermediate: AxisName,
-    Rows: AxisName,
-    Capacity: AxisName,
-    D: MaterializableScalar + FetchCast<f32>,
-    S: MaterializableScalar + FetchCast<f32>,
-    P,
->(
-    context: &mut Device,
-    weights: &HbmTensor<f8e4m3, Chip, Blocked<Hidden, Intermediate>>,
-    first: GateUp<Hidden, Intermediate>,
-    normalized: Live<&Owned<Hidden, Rows>, Capacity>,
-    compact: bool,
-    (scales, gate_channels, up_channels, before_final_slab): (
-        impl FnOnce(&mut Device, &Owned<Hidden, Rows>, usize) -> HbmTensor<D, Chip, m![Rows]>,
-        impl FnOnce(&mut Device) -> Channels<Intermediate, Rows, S>,
-        impl FnOnce(&mut Device) -> Channels<Intermediate, Rows, S>,
-        impl FnOnce(&mut Device) -> P,
-    ),
-) -> (
-    (
-        Projection<Intermediate, Rows>,
-        Projection<Intermediate, Rows>,
-    ),
-    P,
-) {
-    const { assert!(Hidden::SIZE / 1024 == 4, "written for four passes") };
-    let sweep = Sweep { compact };
-    let waves = (normalized.count::<axis::Rows<128>>(), normalized.rows());
-    let (live, rows) = waves;
-    let normalized = *normalized.value();
-    let packed =
-        gate::Pack::<Rows, Hidden, _, _>(PhantomData).forward(&mut *context, normalized.view());
-    let stored = gate::Store.forward(&mut *context, (&packed, (live, rows)));
-    let scales = scales(&mut *context, normalized, rows);
-    let scales: DmTensor<
-        D,
-        Chip,
-        Cluster<Intermediate>,
-        Slice<Intermediate, Rows>,
-        m![Rows % (Rows / 8)],
-    > = scales.to_dm(&mut context.tdma);
-    let input = Tiles::<Intermediate>(PhantomData).forward(&mut *context, (&stored, (live, rows)));
-    let pair = |context: &mut Device, panel: usize| -> GateUp<Hidden, Intermediate> {
-        stage_gate_up(context, weights, panel)
-    };
-    let second = pair(context, 1);
-    let scale = FetchRows.forward(&mut *context, scales.view());
-    // SAFETY: both partitions copy rows over the outer digit and keep rows in the inner digit.
-    let scales = unsafe {
-        scales.reshape::<Chip, Cluster<Intermediate>,
-                m![Hidden % 1024 / 32, Rows / (Rows / 8)], m![Rows % (Rows / 8)]>()
-    };
-    let tiles = [
-        FetchTile.forward(&mut *context, (&scales, 0)),
-        FetchTile.forward(&mut *context, (&scales, 1)),
-        FetchTile.forward(&mut *context, (&scales, 2)),
-        FetchTile.forward(&mut *context, (&scales, 3)),
-    ];
-    let mut first_tile = Input::<Hidden, Intermediate, Rows>::new();
-    Quantize.forward(&mut *context, (&input[0], (&tiles[0], 0), &mut first_tile));
-    let l = Fill.forward(&mut *context, (&first_tile, (0, 0)));
-    // Short launches use only the already-quantized first wave, for all four input slabs.
-    let quantized = if compact && rows <= 16 {
-        first_tile
-    } else {
-        let mut quantized = Input::<Hidden, Intermediate, Rows>::new();
-        #[unroll]
-        for wave in 0..4 {
-            Quantize.forward(
-                &mut *context,
-                (&input[wave], (&tiles[wave], wave), &mut quantized),
-            );
-        }
-        quantized
-    };
-    let panel = |context: &mut Device, term: usize| -> Panel<Hidden, Intermediate> {
-        weights
-            .view()
-            .tile::<m![Term], 1, m![Term = 1 # 2, Hidden / 1024,
-                    Intermediate / (Intermediate / 64), Hidden % 1024 / 128,
-                    { Out<Intermediate> }, Hidden % 128]>(term)
-            .tile::<m![Hidden / 1024], 1, m![Term = 1 # 2,
-                    Hidden / 1024 = 1 # (Hidden / 1024), Intermediate / (Intermediate / 64),
-                    Hidden % 1024 / 128, { Out<Intermediate> }, Hidden % 128]>(
-                const { Hidden::SIZE / 1024 - 1 },
-            )
-            .to_dm(&mut context.tdma)
-    };
-    let add = |context: &mut Device,
-               (left, right): (&Both<Intermediate, Rows>, &Both<Intermediate, Rows>)|
-     -> Both<Intermediate, Rows> {
-        let mut sums: Both<Intermediate, Rows> = DmTensor::new();
-        let addition = Add::of::<
-            m![Rows % (Rows / 8), Term],
-            m![{ Out<Intermediate> } / 8],
-            m![{ Out<Intermediate> } % 8],
-            Side,
-            _,
-            _,
-            _,
-            _,
-        >(&mut *context, (left, right));
-        addition.commit_view(sums.view_mut());
-        sums
-    };
-    let mut b0: Both<Intermediate, Rows> = DmTensor::new();
-    let l = sweep.forward(&mut *context, (&quantized, &first, &mut b0, (0, l), waves));
-    let third = pair(context, 2);
-    let mut b1: Both<Intermediate, Rows> = DmTensor::new();
-    let l = sweep.forward(&mut *context, (&quantized, &second, &mut b1, (1, l), waves));
-    let (sums, (g3, u3)) = if compact {
-        let last = (panel(context, 0), panel(context, 1));
-        (add(context, (&b0, &b1)), last)
-    } else {
-        (
-            add(context, (&b0, &b1)),
-            (panel(context, 0), panel(context, 1)),
-        )
-    };
-    let mut b2: Both<Intermediate, Rows> = DmTensor::new();
-    let l = sweep.forward(&mut *context, (&quantized, &third, &mut b2, (2, l), waves));
-    let sums = add(context, (&sums, &b2));
-    let prefetched = before_final_slab(context);
-    let mut b3: Both<Intermediate, Rows> = DmTensor::new();
-    let l = sweep.forward(
-        &mut *context,
-        (&quantized, &g3, (&mut b3, 0), (3, l), waves),
-    );
-    let gate_channels = gate_channels(context);
-    let channel = FetchChannels.forward(&mut *context, &gate_channels);
-    let gate = Combine.forward(&mut *context, ((&sums, &b3, 0), (&scale, &channel), rows));
-    sweep.forward(
-        &mut *context,
-        (&quantized, &u3, (&mut b3, 1), (3, l), waves),
-    );
-    let up_channels = up_channels(context);
-    let channel = FetchChannels.forward(&mut *context, &up_channels);
-    let up = Combine.forward(&mut *context, ((&sums, &b3, 1), (&scale, &channel), rows));
-    ((gate, up), prefetched)
 }

@@ -8,6 +8,7 @@
 //!   its views of the layers; every later call borrows them, one call at a time.
 
 use super::Decoder;
+use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::io;
@@ -58,9 +59,9 @@ pub enum Kind {
 }
 
 impl CacheSpec {
-    /// The cache the calls of `model` read.
+    /// The cache the calls of `model` read, however their rows' attention is tiled.
     pub fn of<D: Decoder>(model: &D) -> Self {
-        model.limits().cache
+        model.limits(Tiling::default()).cache
     }
 
     /// Bytes one layer of each group occupies for `blocks` blocks. Refuses no blocks, a

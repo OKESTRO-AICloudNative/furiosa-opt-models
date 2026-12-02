@@ -91,7 +91,7 @@ pub(super) fn load<Z: Geometry + Decode>(
     buffer: &Rows<Z>,
     tile: Live<(), Capacity<Z>>,
 ) -> Owned<Width<Z>, Span> {
-    use crate::modules::generic::schedule::Fill;
+    use crate::tensor::live::Fill;
     if tile.rows() == Span::SIZE {
         return buffer.fill(device, tile);
     }
@@ -106,7 +106,7 @@ pub(super) fn store<Z: Geometry + Decode>(
     buffer: &mut Rows<Z>,
     tile: Live<(), Capacity<Z>>,
 ) {
-    use crate::modules::generic::schedule::Spill;
+    use crate::tensor::live::Spill;
     if tile.rows() == Span::SIZE {
         buffer.spill(device, rows, tile);
     } else {
