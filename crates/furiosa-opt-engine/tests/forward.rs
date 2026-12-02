@@ -71,6 +71,7 @@ fn measure((repo, revision): (&str, &str)) {
                     let case = format!("in-{input}-out-{output}-decode-rows-{rows}");
                     (case, input + output / 2, 1, rows)
                 });
+            let chunk = input.min(chunk);
             let prefill = format!("in-{input}-prefill-chunk-{chunk}");
             std::iter::once((prefill, input - chunk, chunk, 1)).chain(decode)
         })
