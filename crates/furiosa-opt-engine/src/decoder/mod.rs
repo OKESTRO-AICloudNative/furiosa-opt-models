@@ -114,6 +114,8 @@ pub struct Limits {
     pub window: usize,
     /// Rows of a call, across its requests.
     pub rows: usize,
+    /// Multi-row requests per call when adaptive tiling uses separate prompt slots.
+    pub prompt_slots: Option<usize>,
     /// The cache the calls read.
     pub cache: CacheSpec,
     /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
@@ -668,6 +670,10 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
     Limits {
         window: launch::Positions::<S>::SIZE,
         rows,
+        prompt_slots: match tiling {
+            Tiling::Adaptive => Some(S::Sequences::SIZE),
+            Tiling::Fixed => None,
+        },
         cache: CacheSpec {
             pools: vec![Pool {
                 block: Block::SIZE,
