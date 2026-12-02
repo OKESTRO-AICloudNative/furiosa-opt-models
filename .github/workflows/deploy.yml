@@ -24,7 +24,7 @@ jobs:
       - run: |
           for run in $(gh run list --workflow nightly.yml --branch main --status completed \
               --limit 10 --json databaseId --jq '.[].databaseId'); do
-            gh run download "$run" --name nightly-summary --dir docs/theme/data && break
+            if gh run download "$run" --name nightly-summary --dir docs/theme/data; then break; fi
           done
         env:
           GH_TOKEN: ${{ github.token }}
