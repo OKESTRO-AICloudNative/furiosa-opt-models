@@ -139,6 +139,11 @@
   ],
   "fixtures": [
     {
+      "id": "MiniMaxAI/MiniMax-H3",
+      "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
+      "download": ["FL2VA/*.json"]
+    },
+    {
       "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4",
       "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
       "download": ["*.json", "*.safetensors"]
