@@ -94,7 +94,6 @@ class Requested(Served):
 
 
 LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
-QUANTIZATION: Final = "loads each checkpoint's own weights and quantizes none; omit --quantization"
 
 
 class Resolved(Served):
@@ -110,8 +109,11 @@ class Resolved(Served):
     attn_dp_size: Literal[1] = Field(description="requires attn_dp_size=1")
     enable_lora: Unset = Field(description=LORA)
     lora_paths: Unset = Field(description=LORA)
-    quantization: Unset = Field(description=QUANTIZATION)
-    quantization_param_path: Unset
+    # Keep SGLang's method string intact; load resolution checks it against the checkpoint.
+    quantization: str | None
+    quantization_param_path: Unset = Field(
+        description="loads no external quantization parameter file; omit --quantization-param-path"
+    )
     enable_hisparse: Unset
     enable_return_hidden_states: Unset
     enable_return_routed_experts: Unset
@@ -340,6 +342,11 @@ class Platform(SRTPlatform):
                 raise Refused(
                     "speculative_algorithm", "serves no speculative decoding in --encoder-only mode"
                 )
+            # The encoder-only load builds no decoder options, whose check would refuse it.
+            if resolved.quantization is not None:
+                raise Refused(
+                    "quantization", "loads the encoder's own BF16 weights; omit --quantization"
+                )
         server_args.gpu_id_step = tensor
         server_args.tp_size = 1
         # The engine allocates each chip's cache whole, so a model split over chips needs the
@@ -354,9 +361,21 @@ class Platform(SRTPlatform):
         from furiosa_opt_sglang.load import options, verify_checkpoint, verify_draft
 
         hf_config = cast("PretrainedConfig", model_config.hf_config)
-        loads: Options | None = None
+        # A decoder's options refuse a --quantization naming another method than the checkpoint's
+        # under its own option name, so they are built outside the model_path refusal below.
+        loads: Options | None = (
+            None
+            if resolved.encoder_only
+            else options(
+                model_config,
+                tensor,
+                resolved.kv_cache_dtype,
+                deterministic=resolved.enable_deterministic_inference,
+                quantization=resolved.quantization,
+            )
+        )
         try:
-            if resolved.encoder_only:
+            if loads is None:
                 import furiosa_opt_engine as engine
                 from furiosa_opt_sglang.checkpoint import configured
                 from furiosa_opt_sglang.encoder_adapter import require_adapter
@@ -367,13 +386,6 @@ class Platform(SRTPlatform):
                 _ = require_adapter(architectures)
                 # The encoder reads no weight the language model's quantization covers.
                 _ = engine.Encoder(checkpoint)
-            else:
-                loads = options(
-                    model_config,
-                    tensor,
-                    resolved.kv_cache_dtype,
-                    deterministic=resolved.enable_deterministic_inference,
-                )
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
         if loads is not None:

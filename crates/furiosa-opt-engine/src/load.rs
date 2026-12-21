@@ -89,9 +89,9 @@ pub(crate) fn read_quantized<R>(
 }
 
 /// Projection weight dtype for `checkpoint`: BF16 for encoders and unquantized checkpoints, U8 for
-/// packed NVFP4 codes, and F8_E4M3 for all other quantized checkpoints. A decoder checkpoint that
-/// declares its quantization only where the engine does not read it is refused rather than taken
-/// for BF16; the encoder reads no weight the language model's quantization covers.
+/// packed NVFP4 codes (W4A4 or W4A16), and F8_E4M3 for all other quantized checkpoints. A decoder
+/// checkpoint that declares its quantization only where the engine does not read it is refused
+/// rather than taken for BF16; the encoder reads no weight the language model's quantization covers.
 pub(crate) fn precision(checkpoint: &Checkpoint, is_encoder: bool) -> Result<Dtype, LoadError> {
     if is_encoder {
         return Ok(Dtype::BF16);
@@ -100,11 +100,12 @@ pub(crate) fn precision(checkpoint: &Checkpoint, is_encoder: bool) -> Result<Dty
     if declaration.is_none() && checkpoint.quantization().is_none() {
         return Ok(Dtype::BF16);
     }
-    if declaration
-        .and_then(|declared| declared.get("quant_algo"))
-        .and_then(Value::as_str)
-        == Some("NVFP4")
-    {
+    if matches!(
+        declaration
+            .and_then(|declared| declared.get("quant_algo"))
+            .and_then(Value::as_str),
+        Some("NVFP4" | "W4A16_NVFP4")
+    ) {
         return Ok(Dtype::U8);
     }
     Ok(Dtype::F8_E4M3)
