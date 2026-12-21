@@ -1,10 +1,26 @@
 //! Write the engine's type stubs into its Python package.
 
 use pyo3_stub_gen::pyproject::PyProject;
-use std::fs;
-use std::{io, path::Path, process::Command};
+use std::{env, fs, io, path::Path, process::Command};
 
 fn main() -> pyo3_stub_gen::Result<()> {
+    let mut ruff = None;
+    let mut arguments = env::args_os().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--ruff" {
+            let value = arguments
+                .next()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| io::Error::other("--ruff requires a program path"))?;
+            ruff = Some(value);
+        } else {
+            return Err(io::Error::other(format!(
+                "unexpected argument: {}",
+                argument.to_string_lossy()
+            ))
+            .into());
+        }
+    }
     let info = furiosa_opt_python::stub_info()?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     // The wheel's pyproject sits in the engine's directory and builds this package.
@@ -33,19 +49,26 @@ fn main() -> pyo3_stub_gen::Result<()> {
             .lines()
             .flat_map(|line| [line.trim_end(), "\n"])
             .collect();
+        // Native classes that permit subclasses are disjoint bases for type checkers.
+        for class in module.class.values().filter(|class| class.subclass) {
+            if !text.lines().any(|line| line == "import typing_extensions") {
+                text = patch(
+                    text,
+                    "\n__all__ = [",
+                    "\nimport typing_extensions\n\n__all__ = [",
+                );
+            }
+            let suffix = if class.bases.is_empty() { ":" } else { "(" };
+            let anchor = format!("\nclass {}{suffix}", class.name);
+            let replacement = format!("\n@typing_extensions.disjoint_base{anchor}");
+            text = patch(text, &anchor, &replacement);
+        }
         let file = match name.strip_prefix("engine.") {
             None => {
                 text = patch(
                     text,
                     "def __getitem__(self, rows: slice)",
                     "def __getitem__(self, rows: slice, /)",
-                );
-                // Each model's class derives from `Decoder`, so type checkers learn it is a
-                // disjoint base.
-                text = patch(
-                    text,
-                    "\nclass Decoder:",
-                    "\n@typing_extensions.disjoint_base\nclass Decoder:",
                 );
                 "__init__.pyi".to_string()
             }
@@ -66,27 +89,29 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 "\n@typing.final\nclass Request:",
                 &format!("{enums}\n@typing.final\nclass Request:"),
             );
-            // Each kind's class derives from `Kind`, so type checkers learn it is a disjoint base.
-            text = patch(
-                text,
-                "import typing\n",
-                "import typing\nimport typing_extensions\n",
-            );
-            text = patch(
-                text,
-                "\nclass Kind:",
-                "\n@typing_extensions.disjoint_base\nclass Kind:",
-            );
         }
         let path = directory.join(file);
         fs::write(&path, text)?;
         paths.push(path);
     }
+    for entry in fs::read_dir(&directory)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "pyi") && !paths.contains(&path) {
+            fs::remove_file(path)?;
+        }
+    }
     let root = manifest.join("../..");
     for args in [&["format"][..], &["check", "--fix"][..], &["format"][..]] {
-        let status = Command::new("uv")
+        let mut command = match &ruff {
+            Some(program) => Command::new(program),
+            None => {
+                let mut uv = Command::new("uv");
+                uv.args(["run", "--only-group", "dev", "ruff"]);
+                uv
+            }
+        };
+        let status = command
             .current_dir(&root)
-            .args(["run", "--only-group", "dev", "ruff"])
             .args(args)
             .args(&paths)
             .status()?;

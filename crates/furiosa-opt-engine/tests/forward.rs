@@ -1,5 +1,5 @@
 //! The forward calls the bench workflow measures: for each text checkpoint it lists, one call of
-//! each nightly serving workload of `.github/benchmarks.json`, repeated, in a Chrome trace that CI
+//! each nightly serving workload of the model inventory, repeated, in a Chrome trace that CI
 //! reads forward and kernel metrics from.
 //!
 //! - A workload's calls are the histories its steps reach: the prompt's last chunk, and a decode
@@ -12,9 +12,9 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, Keep, Request, Rows};
-use furiosa_opt_engine::{Checkpoint, LoadOptions};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
+use furiosa_opt_engine::{Checkpoint, Decoder};
+use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
@@ -26,7 +26,7 @@ const REPETITIONS: usize = 20;
 macro_rules! forward {
     ($($test:ident: $hub:expr;)*) => {$(
         #[test]
-        #[ignore = "opens a device"]
+        #[ignore = "measures forward latency; run alone"]
         fn $test() {
             measure($hub);
         }
@@ -49,12 +49,9 @@ forward! {
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-    let model = LoadOptions::new()
-        .load(&mut device, &checkpoint)
-        .unwrap()
-        .decoder()
-        .unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+    let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
+    let weights = model.load(&mut device, &checkpoint).unwrap();
     let limits = model.limits();
     let (chunk, block) = (
         limits.rows,
@@ -122,7 +119,9 @@ fn measure((repo, revision): (&str, &str)) {
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model.forward(&mut device, &cache, &requests, &[]).await?;
+                    let _rows = model
+                        .forward(&mut device, &weights, &cache, &requests, &[])
+                        .await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
                     device.synchronize().await.map_err(io::Error::other)
@@ -140,7 +139,7 @@ fn measure((repo, revision): (&str, &str)) {
 fn workloads() -> (Vec<(usize, usize)>, Vec<usize>) {
     let inventory = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../.github/benchmarks.json"
+        "/../../docs/models/inventory.json"
     ));
     let inventory: serde_json::Value = serde_json::from_str(inventory).unwrap();
     let nightly = inventory["tasks"]["text"]["serving"]["nightly"]

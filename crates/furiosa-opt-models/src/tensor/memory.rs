@@ -1,17 +1,22 @@
-//! Where the leaves of a weight tree live, typed tensors over device storage, and the storage dtype
-//! of a scalar type.
+//! Storage backends for weight trees, typed device tensors, and scalar storage dtypes.
 //!
 //! - A tree is generic over its memory `X: Memory`; its leaves are `X::Tensor<D, C, S>` (scalar
 //!   `D`, chip mapping `C`, element mapping `S`).
 //! - [`Hbm`] keeps every leaf in device memory; `&X` borrows the leaves of a tree in `X`. Kernels
-//!   run on `T<&Hbm>`. No tree lives on host: a load stages each tensor on host only until it is
-//!   in HBM.
+//!   run on `T<&Hbm>`. Ordinary eager loading stages each tensor on the host until upload,
+//!   then keeps the weight in HBM without retaining that staging storage.
+//! - [`residency`] maps and visits trees over other memory backends. An optional residency
+//!   backend can retain prepared host sources alongside device copies that may be evicted and
+//!   reloaded. That backend owns the retention and lifecycle policy; [`Memory`] itself supplies
+//!   neither and does not change ordinary eager loading.
 
 use furiosa_opt_std::prelude::{HbmTensor, M, MaterializableScalar, Scalar};
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 pub use safetensors::Dtype;
 use std::io;
 use std::ops::RangeBounds;
+
+pub mod residency;
 
 /// Where every leaf of a tree lives.
 pub trait Memory {
@@ -90,7 +95,7 @@ mod tests {
     use super::*;
     use crate::tensor::axis::Eight;
     use crate::tests::DEVICE;
-    use furiosa_opt_std::prelude::{Broadcast, Device, Symbol, Topology, m};
+    use furiosa_opt_std::prelude::{Broadcast, Symbol, Topology, m};
     use std::ops::Range;
 
     /// Storage splits only into whole, nonempty blocks that start 8-byte aligned and span whole
@@ -98,7 +103,7 @@ mod tests {
     #[test]
     fn refuses_partial_or_unaligned_blocks() -> io::Result<()> {
         let _lease = DEVICE.blocking_lock();
-        let device = Device::new(Topology { chips: 1, pes: 8 }).map_err(io::Error::other)?;
+        let device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let buffer = Buffer::alloc(&device, 72).map_err(io::Error::other)?;
         let split = |range: Range<usize>, bytes| {
             let buffer = buffer.alias(range).map_err(io::Error::other)?;

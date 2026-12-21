@@ -2,10 +2,12 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Lends one borrowed input to each module of a pair or triple, returning their outputs in order.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(T))]
 pub struct Fork<T>(pub T);
 
 /// A composition, not an op.
@@ -45,7 +47,7 @@ mod tests {
     #[test]
     fn forks_in_module_order() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         assert_eq!(
             Fork((Scale(2), Scale(3))).forward(device, trace, &mut ((), ()), &7),

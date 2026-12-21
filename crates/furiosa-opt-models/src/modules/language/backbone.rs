@@ -2,11 +2,13 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 
 /// Embeds the input, then passes the hidden values to the body; the body is its checkpoint's
 /// `layers`, and the embedding names itself.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Embedding, Body))]
 pub struct Backbone<Embedding, Body> {
     #[load(rename = "")]
     pub embedding: Embedding,
@@ -134,7 +136,7 @@ mod tests {
     fn accepts_ids_and_embedded_rows() {
         let _lease = DEVICE.blocking_lock();
         let device =
-            &mut Device::new(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 }).unwrap();
+            &mut crate::tests::open(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 });
         let model = Normalized::new(
             Backbone {
                 embedding: Then(Embedding([7, 13]), Scale(3)),

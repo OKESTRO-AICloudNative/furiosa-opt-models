@@ -14,12 +14,6 @@ def register() -> None:
         LinearAttnModelSpec,
         register_linear_attn_model,
     )
-    from sglang.srt.managers.io_struct import (
-        ReleaseMemoryOccupationReqInput,
-        ReleaseMemoryOccupationReqOutput,
-        ResumeMemoryOccupationReqInput,
-        ResumeMemoryOccupationReqOutput,
-    )
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
     )
@@ -34,13 +28,18 @@ def register() -> None:
     from transformers import AutoConfig
 
     from furiosa_opt_sglang import speculative
+    from furiosa_opt_sglang.encoder import (
+        allow_encoder_disaggregation,
+        load_encoder_model,
+        preprocess_media,
+    )
     from furiosa_opt_sglang.generation import Sampled
     from furiosa_opt_sglang.offload import Strategy
     from furiosa_opt_sglang.paging import assign
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
-    from furiosa_opt_sglang.residency import release, resume
-    from furiosa_opt_sglang.runner import Module
+    from furiosa_opt_sglang.residency import Adapter
+    from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
     def unbound(*, device: str) -> None:
@@ -68,26 +67,7 @@ def register() -> None:
     def saver(
         create: Callable[[bool], TorchMemorySaverAdapter], enable: bool
     ) -> TorchMemorySaverAdapter:
-        _ = enable
-        return create(False)
-
-    def module(updater: SchedulerWeightUpdaterManager) -> Module:
-        # SGLang leaves the updater's worker untyped; the plugin replaces SGLang's worker.
-        return cast("Worker", updater.tp_worker).runner.model
-
-    def released(
-        _result: ReleaseMemoryOccupationReqOutput,
-        updater: SchedulerWeightUpdaterManager,
-        request: ReleaseMemoryOccupationReqInput,
-    ) -> None:
-        release(module(updater), request.tags, updater.flush_cache)
-
-    def resumed(
-        _result: ResumeMemoryOccupationReqOutput,
-        updater: SchedulerWeightUpdaterManager,
-        request: ResumeMemoryOccupationReqInput,
-    ) -> None:
-        resume(module(updater), request.tags)
+        return Adapter() if enable else create(False)
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = cast(
@@ -129,6 +109,26 @@ def register() -> None:
     for target, kind, function in (
         # The engine executes the scheduled batches.
         ("sglang.srt.managers.tp_worker.TpModelWorker", HookType.REPLACE, Worker),
+        # SGLang's EPD service keeps preprocessing, caching and transport; the engine runs a
+        # registered media encoder through its model-specific processor adapter.
+        (
+            "sglang.srt.disaggregation.encoder.server.load_model",
+            HookType.AROUND,
+            load_encoder_model,
+        ),
+        # SGLang's EPD allowlist can lag the architectures exposed through engine adapters.
+        (
+            "sglang.srt.arg_groups.pd_disaggregation_hook.handle_encoder_disaggregation",
+            HookType.AROUND,
+            allow_encoder_disaggregation,
+        ),
+        # A model adapter can replace SGLang's generic media preprocessing when its processor
+        # defines a different input or output-row contract.
+        (
+            "sglang.srt.disaggregation.encoder.preprocessor.EncoderPreprocessor.process_mm_items",
+            HookType.AROUND,
+            preprocess_media,
+        ),
         # SGLang's speculative workers run torch draft models; the engine drafts and verifies.
         (
             "sglang.srt.speculative.spec_info.SpeculativeAlgorithm.create_worker",
@@ -161,9 +161,7 @@ def register() -> None:
             HookType.AROUND,
             saver,
         ),
-        # Releasing and resuming memory by tag move the engine's weights and cache storage.
-        (f"{manager}.release_memory_occupation", HookType.AFTER, released),
-        (f"{manager}.resume_memory_occupation", HookType.AFTER, resumed),
+        (manager, HookType.REPLACE, Controls),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",

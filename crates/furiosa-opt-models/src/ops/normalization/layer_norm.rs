@@ -3,6 +3,7 @@
 use super::{Lines, Tile, TilePart, TileParts, TileRows};
 use crate::Op;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
@@ -11,8 +12,9 @@ pub(crate) const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 /// Per-row mean/variance normalization, then the checkpoint's `weight` scale and `bias`; `EPSILON`
 /// holds epsilon's FP32 bits, which a load places in the `Epsilon` leaf.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
 #[load(tree)]
+#[residency(children(Weight, Epsilon))]
 pub struct LayerNorm<Weight, Epsilon, const EPSILON: usize = { self::EPSILON }> {
     /// Learned scale per feature.
     pub weight: Weight,
@@ -325,7 +327,7 @@ mod tests {
         round: fn(f32) -> f32,
     ) {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let values: Vec<f32> = residual(R::SIZE, W::SIZE)
             .iter()
             .enumerate()

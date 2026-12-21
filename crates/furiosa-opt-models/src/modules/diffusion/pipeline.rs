@@ -139,7 +139,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::diffusion::{Denoiser, Guider, Sampler, Unpatch};
+    use crate::modules::diffusion::{Denoiser, Guider, Sampler};
     use crate::tests::DEVICE;
     use crate::{First, Identity, Layers, Unrolled};
     use furiosa_opt_std::prelude::Topology;
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn preserves_independent_histories() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = Pipeline {
             encode: Identity,
             prepare: First,
@@ -361,10 +361,7 @@ mod tests {
                             layers: [Layer],
                             kind: Unrolled,
                         },
-                        head: Unpatch {
-                            head: Head,
-                            restore: First,
-                        },
+                        head: Head,
                     }),
                     combine: Combine,
                 },
@@ -407,7 +404,7 @@ mod tests {
     #[test]
     fn commits_completed_chunks() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = Chunked {
             condition: Condition,
             prepare: First,

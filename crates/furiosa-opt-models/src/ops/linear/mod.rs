@@ -4,7 +4,8 @@ pub use affine::{Affine, Bias, output, query};
 pub(crate) use affine::{Coefficients, Inputs, Outputs};
 pub(crate) use decode::Matrix;
 pub use experts::Experts;
-pub(crate) use rows::Projection;
+pub use rows::panels::Blocked;
+pub(crate) use rows::{LiveProjection, Projection};
 
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -17,12 +18,14 @@ use crate::ops::normalization::Spread;
 use crate::tensor::form::Weight;
 use crate::tensor::form::{BlockScaled, Part, Projections};
 use crate::tensor::mapping;
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Lanes, live::Live};
 
 pub mod affine;
 mod decode;
 pub(crate) mod experts;
 pub(crate) mod fp8;
+mod grouped;
 pub(crate) mod kernel;
 pub mod modulation;
 pub mod nvfp4;
@@ -32,9 +35,10 @@ pub(crate) mod rows;
 pub(crate) mod split;
 pub(crate) mod stream;
 
-/// Multiply BF16 input rows by a retained [Out, In] weight matrix transposed: its checkpoint's
-/// `weight`, held as `T`, the HBM tensor or a borrow of it in a borrowed tree.
-#[derive(DeviceSend, Load)]
+/// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
+/// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(T))]
 pub struct Linear<
     In: AxisName,
     Out: AxisName,
@@ -47,7 +51,7 @@ pub struct Linear<
 }
 
 impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
-    /// Retain the BF16 [Out, In] matrix, owned or borrowed, without copying it.
+    /// Retain the BF16 [Out, In] coefficients in their storage form without copying them.
     pub fn new(weight: Weight<m![Out, In], Chips, T>) -> Self {
         Self {
             affine: Affine::new(weight.into_tensor(), ()),
@@ -57,15 +61,12 @@ impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
 }
 
 /// A matrix whose value is built on host, as a converted one's is, held as its tensor is.
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, T>
-    Load<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>> for Linear<In, Out, Chips, T>
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, E: M, T> Load<HostTensor<bf16, E>>
+    for Linear<In, Out, Chips, T>
 where
-    T: Load<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>>,
+    T: Load<HostTensor<bf16, E>>,
 {
-    fn load(
-        context: &mut load::Context<'_>,
-        host: HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
-    ) -> Result<Self, LoadError> {
+    fn load(context: &mut load::Context<'_>, host: HostTensor<bf16, E>) -> Result<Self, LoadError> {
         T::load(context, host).map(|weight| Self {
             affine: Affine::new(weight, ()),
             shape: PhantomData,
@@ -139,20 +140,15 @@ where
 }
 
 /// A matrix built on host written into the held tensor's storage.
-impl<'t, In: AxisName, Out: AxisName, Chips: M + 'static, T>
-    Load<(
-        &'t mut Linear<In, Out, Chips, T>,
-        HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
-    )> for &'t mut Linear<In, Out, Chips, T>
+impl<'t, In: AxisName, Out: AxisName, Chips: M + 'static, E: M, T>
+    Load<(&'t mut Linear<In, Out, Chips, T>, HostTensor<bf16, E>)>
+    for &'t mut Linear<In, Out, Chips, T>
 where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>)>,
+    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, E>)>,
 {
     fn load(
         context: &mut load::Context<'_>,
-        (into, host): (
-            &'t mut Linear<In, Out, Chips, T>,
-            HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
-        ),
+        (into, host): (&'t mut Linear<In, Out, Chips, T>, HostTensor<bf16, E>),
     ) -> Result<Self, LoadError> {
         <&mut T as Load<_>>::load(context, (&mut into.affine.weight, host))?;
         Ok(into)
@@ -327,7 +323,8 @@ where
 
 /// A biased projection whose output rows come out head-major, each head's `H` features in order,
 /// from its checkpoint's `weight` and `bias` held as `W` and `B`, owned or borrowed.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(W, B))]
 pub struct PerHead<
     In: AxisName,
     Out: AxisName,
@@ -519,7 +516,7 @@ pub(crate) mod tests {
             stride: usize,
         ) {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
             let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
             let widened = |values: &[bf16]| values.iter().map(|v| v.to_f32()).collect::<Vec<f32>>();
@@ -569,7 +566,7 @@ pub(crate) mod tests {
     impl Fixture {
         async fn biased_bands_match<In: AxisName, Out: AxisName, R: AxisName>(stride: usize) {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
             let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
             let bias: Vec<f32> = values(Out::SIZE, 0x1405_7b7e_f767_814f)
@@ -673,7 +670,7 @@ pub(crate) mod tests {
     /// `Count` rows through the fused projection give what the host computes for each, and what
     /// one row gives alone, bit for bit: a lane holds one row and nothing else.
     async fn rows_project_as_alone<In: AxisName, Out: AxisName, Count: AxisName>() {
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(Count::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
         let expected = oracle(&inputs, &weight, In::SIZE);
@@ -749,7 +746,7 @@ pub(crate) mod tests {
     /// The scratch a skipped group writes is whatever an earlier launch left, so full and partial
     /// launches over other rows precede each one that is compared.
     async fn counts_groups<In: AxisName, Out: AxisName>() {
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let qkv = linear::Affine::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight)
@@ -920,7 +917,7 @@ pub(crate) mod tests {
         type In = geometry::Hidden<2048>;
         type Out = geometry::ProjectionWidth<3072>;
         type R = axis::Rows<2048>;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
         let bias: Vec<f32> = values(Out::SIZE, 0x1405_7b7e_f767_814f)
@@ -1011,7 +1008,7 @@ pub(crate) mod tests {
         type In = geometry::Hidden<5376>;
         type Out = geometry::ProjectionWidth<192>;
         type R = axis::Rows<128>;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
         let expected: Vec<f64> = inputs

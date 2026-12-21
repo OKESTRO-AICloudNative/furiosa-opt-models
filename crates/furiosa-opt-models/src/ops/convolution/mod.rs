@@ -30,12 +30,14 @@ use crate::ops::linear;
 use crate::specialize::convolution::{Group, Narrow, Outputs, Slabs, Strategy};
 use crate::tensor::form::Weight;
 use crate::tensor::image::{Grid, Image};
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, parallel::Chip};
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
 
 pub mod activation;
 pub mod frames;
 pub mod input;
+pub mod output;
 pub mod residual;
 pub mod transpose;
 
@@ -43,8 +45,9 @@ axes![Term = 2, Lag = 8, Lane = 8, Reach = 16, Split = 2];
 
 /// torch's convolution `y[o, t] = b[o] + sum_k sum_c w[o, c, k] x[c, STRIDE t + DILATION k - pad]`,
 /// `W` in its strategy's mapping; returned padding rows hold what `P` reads.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
 #[load(tree)]
+#[residency(children(W, B))]
 pub struct Convolution<W, B = (), const STRIDE: usize = 1, const DILATION: usize = 1, P = ()> {
     pub weight: W,
     pub bias: B,
@@ -1030,7 +1033,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn dilated_convolution_matches_definition() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(convolution.topology()).unwrap();
+            let mut device = crate::tests::open(convolution.topology());
             let case = Case::new(4000, In::SIZE, Out::SIZE, Tap::SIZE);
             let (input, weight, bias) =
                 Case::upload::<In, Out, Tap, Rows>(&mut device, &case, 4000).await;
@@ -1071,7 +1074,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn split_convolution_matches_definition() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(convolution.topology()).unwrap();
+            let mut device = crate::tests::open(convolution.topology());
             let case = Case::new(1035, In::SIZE, Out::SIZE, Tap::SIZE);
             let (input, weight, bias) =
                 Case::upload::<In, Out, Tap, Rows>(&mut device, &case, 1035).await;
@@ -1120,7 +1123,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn wide_single_convolution_matches_definition() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(single.topology()).unwrap();
+            let mut device = crate::tests::open(single.topology());
             let case = Case::new(207, In::SIZE, Out::SIZE, Tap::SIZE);
             let (_, weight, bias) =
                 Case::upload::<In, Out, Tap, Rows>(&mut device, &case, 207).await;
@@ -1146,7 +1149,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn wide_half_convolution_matches_definition() {
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(half.topology()).unwrap();
+            let mut device = crate::tests::open(half.topology());
             let case = Case::new(207, In::SIZE, Out::SIZE, Tap::SIZE);
             let (input, weight, bias) =
                 Case::upload::<In, Out, Tap, Rows>(&mut device, &case, 207).await;

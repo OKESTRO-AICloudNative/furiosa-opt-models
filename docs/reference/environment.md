@@ -20,6 +20,8 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 
 ## Tests
 
+Model selection (`--all-models`), [reference outputs](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`), H3 opt-in (`--h3`), and the stub generator's formatter (`--ruff`) are CLI options rather than environment variables.
+
 | Variable | Effect |
 | --- | --- |
-| `FURIOSA_OPT_REFERENCES` | Directory of downloaded [reference outputs](../develop/testing.md#reference-outputs), each in `<directory>/<tag>`. The tests of an inventory row that names a reference read it there. |
+| `FURIOSA_H3_CHECKPOINT` | Local MiniMax H3 checkpoint root or `FL2VA` directory for the opt-in [H3 reference tests](../develop/testing.md#h3-reference-tests). |

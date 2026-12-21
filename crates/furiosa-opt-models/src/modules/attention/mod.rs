@@ -25,6 +25,7 @@ use crate::load::Load;
 
 use crate::Module;
 
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 mod appended;
@@ -105,7 +106,8 @@ pub struct Context<Positions, Write, Read> {
 
 /// Projects the same input independently into query, key and value rows; each reads under the
 /// name its family gives it.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Query, Key, Value))]
 pub struct Projection<Query, Key = Query, Value = Key> {
     #[load(rename = "")]
     pub query: Query,
@@ -140,7 +142,8 @@ where
 }
 
 /// Projects QKV, normalizes Q and K independently and leaves V unchanged.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Projection, QueryNorm, KeyNorm))]
 pub struct NormalizedQkv<Projection, QueryNorm, KeyNorm> {
     #[load(rename = "")]
     pub projection: Projection,
@@ -193,8 +196,47 @@ where
     }
 }
 
+/// Owned Q/K normalization when neither norm carries mutable state.
+impl<
+    's,
+    X,
+    Q,
+    K,
+    V,
+    NormalizedQuery,
+    NormalizedKey,
+    ProjectionState,
+    Projection,
+    QueryNorm,
+    KeyNorm,
+    Env: Copy,
+> Module<&X, Env, &'s mut (ProjectionState,)> for NormalizedQkv<Projection, QueryNorm, KeyNorm>
+where
+    Projection: for<'x> Module<&'x X, Env, &'s mut ProjectionState, Output = (Q, K, V)>,
+    QueryNorm: for<'u> Module<Q, Env, &'u mut (), Output = NormalizedQuery>,
+    KeyNorm: for<'u> Module<K, Env, &'u mut (), Output = NormalizedKey>,
+{
+    type Output = (NormalizedQuery, NormalizedKey, V);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection,): &'s mut (ProjectionState,),
+        hidden: &X,
+    ) -> Self::Output {
+        let (query, key, value) = self
+            .projection
+            .forward(&mut *device, env, projection, hidden);
+        let query = self.query_norm.forward(&mut *device, env, &mut (), query);
+        let key = self.key_norm.forward(device, env, &mut (), key);
+        (query, key, value)
+    }
+}
+
 /// Projects Q/K/V, stores them in the cache, attends over the history and projects the result.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Qkv, Cache, Attend, Project))]
 pub struct Attention<Qkv, Cache, Attend, Project> {
     #[load(rename = "")]
     pub qkv: Qkv,
@@ -355,7 +397,7 @@ mod tests {
     #[test]
     fn projects_each_on_its_own_slot() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let projection = Projection {
             query: Accumulate(1),
             key: Accumulate(2),
@@ -371,7 +413,7 @@ mod tests {
     #[test]
     fn keeps_attention_state_independent() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let attention = Attention {
             qkv: Projection {
                 query: Accumulate(1),
@@ -399,7 +441,7 @@ mod tests {
     #[test]
     fn writes_and_reads_with_its_layers_operands() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let attention = Attention {
             qkv: Positioned {
                 projection: Projection {

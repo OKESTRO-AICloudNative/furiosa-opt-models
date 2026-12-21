@@ -1,12 +1,16 @@
 {% from "commands.md" import vllm_serve, sglang_serve with context %}
-{%- set embedding = benchmarks.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
+{%- set embedding = inventory.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
 # Serving
 
 The vLLM and SGLang plugins serve model functions through each framework's own Python and HTTP APIs, and the model computation runs on RNGD.
 This page shows each serving task for both frameworks; the tabs switch together.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
+For video with stereo audio through vLLM-Omni, see [MiniMax H3](minimax-h3.md).
 
 ## Feature support
+
+This table describes decoder and pooling servers.
+For text-to-video with stereo audio, see the separately validated [MiniMax H3 vLLM-Omni profile](minimax-h3.md).
 
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
@@ -21,22 +25,23 @@ Install a plugin first ([Installation](../getting-started/installation.md)); [Qu
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Custom logits processors | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Watermarking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> (ngram and suffix; no draft model yet) | <span class="support support-yes">Supported</span> (ngram and draft model; no suffix decoding in SGLang) | [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
+| Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> (ngram, suffix and draft model) | <span class="support support-yes">Supported</span> (ngram and draft model; no suffix decoding in SGLang) | [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
 | Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Automatic prefix caching | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
 | FP8 KV cache | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Quantized checkpoints (FP8, NVFP4) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Quantized checkpoints (FP8, NVFP4) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md), [NVFP4](../models/llama3.1-8b-nvfp4.md) |
 | Online quantization | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Quantize a BF16 checkpoint at load](#quantize-a-bf16-checkpoint-at-load) |
 | KV cache offloading | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Offload the KV cache to host memory](#offload-the-kv-cache-to-host-memory) |
 | Sleep mode | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (without speculative decoding) | [Put the server to sleep](#put-the-server-to-sleep) |
+| Reload weights | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reload the served checkpoint](#put-the-server-to-sleep) |
 | Long contexts, up to the compiled window | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve long contexts](#serve-long-contexts) |
 | Context extension past the trained length | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Extend the context past the trained length](#extend-the-context-past-the-trained-length) |
-| Tensor parallelism over a compiled chip count | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Tensor parallelism over a compiled chip count | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [MiniMax H3](minimax-h3.md#serving) uses four chips through one vLLM-Omni worker |
 | Data parallelism | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
 | Pipeline, expert and context parallelism | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | LoRA | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
 | Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Disaggregated encoder and encoder caches | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Disaggregated encoder and encoder caches | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | [Embed media on an encoder-only instance](#embed-media-on-an-encoder-only-instance) |
 | Per-request metrics | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
 | Batch invariance | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
 
@@ -110,14 +115,24 @@ Its message pins an older Arctic Inference release; the extra pins the one the p
 
 ## Speculate with a draft model
 
-With SGLang, a smaller causal language model that shares the target's tokenizer drafts the tokens on the target's chips:
+A smaller causal language model that shares the target's tokenizer drafts tokens for the target to verify.
+vLLM places the draft model on a separate chip beside the target; SGLang loads it on the target's chips and shares their memory:
 
-```bash
-python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
-  --speculative-algorithm STANDALONE --speculative-draft-model-path Qwen/Qwen3-0.6B
-```
+=== "vLLM"
 
-[SGLang options](sglang.md#speculative-decoding) lists what the draft model shares with the target.
+    ```bash
+    vllm serve Qwen/Qwen3-1.7B \
+      --speculative-config '{"method": "draft_model", "model": "Qwen/Qwen3-0.6B", "num_speculative_tokens": 3}'
+    ```
+
+=== "SGLang"
+
+    ```bash
+    python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
+      --speculative-algorithm STANDALONE --speculative-draft-model-path Qwen/Qwen3-0.6B
+    ```
+
+[vLLM options](vllm.md#options) and [SGLang options](sglang.md#speculative-decoding) list what the draft model shares with the target.
 
 ## Reuse cached prefixes
 
@@ -214,6 +229,11 @@ Without the copy, waking reads the checkpoint's files as they are then.
     Releasing the weights alone keeps what the cache held, unless the weights come back from the files, which may then hold weights other than those the cache rows were computed with.
     A resume that fails, such as from files that no longer hold the checkpoint, stops the server, as any scheduler error does in SGLang.
     Without `--enable-memory-saver`, releasing frees nothing, as in SGLang; with speculative decoding, the memory saver is refused.
+    `update_weights_from_disk` rereads only the served checkpoint's files with `load_format=auto`, the default.
+    Resume released weights before reloading.
+    Reload frees the old device weights before loading new ones and replaces the host copy, if enabled, only after the load succeeds.
+    If the device load fails, no weights remain on the device; retry the reload after fixing the cause.
+    The engine does not load weights from tensors, distributed updates, or IPC, and does not expose its device weights for inspection or export.
 
 ## Quantize a BF16 checkpoint at load
 
@@ -354,14 +374,11 @@ Measured on Qwen3-0.6B and Qwen3-8B, a call takes within 5% of the default time 
 
 ## Embed media on an encoder-only instance
 
-An encoder-only vLLM instance, the producer half of a disaggregated encoder, embeds the images, video and audio of each request on the device and saves each item's rows through an encoder cache connector, for a language-only instance to read. The plugin runs Gemma 4 unified's media encoder this way through vLLM's `ECExampleConnector`:
+An encoder-only instance embeds image, video and audio features on the device, then sends each item's rows to a language-only instance. Both plugins support Gemma 4 unified as the producer; neither plugin serves the consumer.
 
-```bash
-vllm serve unsloth/gemma-4-12b-it-NVFP4 \
-  --ec-transfer-config '{"ec_connector": "ECExampleConnector", "ec_role": "ec_producer", "ec_connector_extra_config": {"shared_storage_path": "/tmp/encoder-cache"}}'
-```
+The batching, cache and transfer paths are model-neutral. A framework-specific processor adapter maps each model's inputs and placeholder counts to the engine's media API. Adding a model requires an engine encoder and one adapter in each framework plugin; Gemma 4 is the only registered adapter today.
 
-Each item's rows, one for each of its placeholder tokens, are written to `<shared_storage_path>/<item hash>/encoder_cache.safetensors`. No instance reads them yet: the engine serves no language model of the checkpoint, so the plugin refuses the `ec_consumer` and `ec_both` roles, and SGLang serves neither half.
+See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
 
 ## Choose the chips
 
@@ -379,17 +396,17 @@ Asking for a feature that is not supported yet has one of three outcomes:
 
 - **Refused** before it runs, with the reason: an option the [vLLM](vllm.md#options) or [SGLang](sglang.md#options) page names stops startup, and so does a checkpoint config no served decoder holds, such as a rope type the engine does not compute; a request field [SGLang requests](sglang.md#requests) names fails its request with HTTP 400, and vLLM refuses a request that is not greedy or holds prompt embeddings.
 - **Not verified**: tool calling and reasoning outputs with vLLM and `tool_choice` `auto` may work, as its parsers read the greedy answer, but no test runs them on RNGD yet.
-- **Not refused**: any other way to ask may fail with an internal error or not take effect. A vLLM draft model (`"method": "draft_model"`) passes the option check, then fails at load.
+- **Not refused**: any other way to ask may fail with an internal error or not take effect.
 
 Why each feature is not served yet:
 
 - **Sampling, logprobs and logit changes**: structured outputs (and so a `required` or named tool choice), custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's greedy token, not the scores of the vocabulary.
 - **Reranking and score heads**: SGLang's reranking reads the logprobs of two tokens; vLLM's reranking and either plugin's classification run a score head, which the engine loads but neither plugin calls yet.
 - **Prompt embeddings**: a decoder call takes token IDs.
-- **Multimodal inputs**: no served checkpoint answers about images, video or audio; Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but the engine serves no language model of it.
-- **Speculative methods other than ngram and suffix** (vLLM, which also has no draft model yet) or NGRAM and STANDALONE (SGLang).
-- **FP8 KV cache and quantized checkpoints**: the served checkpoints load BF16 weights and cache keys and values in BF16.
+- **Multimodal generation requests**: neither plugin's generation endpoint accepts images, video or audio. Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but neither plugin serves its language-only consumer.
+- **Speculative methods other than ngram, suffix and draft model** (vLLM) or NGRAM and STANDALONE (SGLang).
+- **FP8 KV cache**: every served model caches keys and values in BF16.
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and the SGLang plugin passes no quantization to the load.
-- **Tensor, pipeline, expert and context parallelism**, and serving across nodes: each served checkpoint runs on one chip.
+- **Pipeline, expert and context parallelism**, and serving across nodes.
 - **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
 - **Disaggregated prefill, KV connectors and a disaggregated encoder**: no cache row moves to another instance, and of a disaggregated encoder only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.

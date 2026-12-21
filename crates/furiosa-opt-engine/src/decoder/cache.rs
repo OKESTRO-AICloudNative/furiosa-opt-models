@@ -7,7 +7,7 @@
 //! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
 //!   its views of the layers; every later call borrows them, one call at a time.
 
-use super::Decoder;
+use super::Model;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
@@ -59,9 +59,9 @@ pub enum Kind {
 }
 
 impl CacheSpec {
-    /// The cache the calls of `model` read, however their rows' attention is tiled.
-    pub fn of<D: Decoder>(model: &D) -> Self {
-        model.limits(Tiling::default()).cache
+    /// The cache the calls of `D` read, however their rows' attention is tiled.
+    pub fn of<D: Model>() -> Self {
+        D::limits(Tiling::default()).cache
     }
 
     /// Bytes one layer of each group occupies for `blocks` blocks. Refuses no blocks, a
@@ -260,8 +260,10 @@ mod tests {
             kind: Kind::State,
             window: None,
         });
-        let device = Device::new(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 })
-            .map_err(io::Error::other)?;
+        let device = furiosa_opt_models::tests::open(furiosa_opt_std::prelude::Topology {
+            chips: 1,
+            pes: 8,
+        });
         let cache = Cache::new(&device, &spec, 3)?;
         let layers = cache.layers();
         assert_eq!(

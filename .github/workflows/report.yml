@@ -1,78 +1,110 @@
 name: report
 
-# Records the traces and sweep summaries a run uploaded. A pull request compares them with its base
-# commit and comments; the nightly run writes the summary the docs show once every job passed.
+# Separate workflow_run workflow required by GitHub: untrusted fork PRs lack secrets,
+# so main's code reads their benchmark artifacts and posts the comparison.
 on:
-  workflow_call:
-    inputs:
-      run: {description: '`pull-request`, `nightly` or `weekly`.', type: string, required: true}
-      passed: {description: Whether every measuring job of the run passed., type: boolean, required: true}
-    secrets:
-      DATADOG_API_KEY: {required: true}
-      DATADOG_APP_KEY: {required: true}
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
 
-permissions: {contents: read, pull-requests: write}
+permissions: {actions: read, contents: read}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  run:
+  find:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.find.outputs.number }}
+      base: ${{ steps.find.outputs.base }}
+      passed: ${{ steps.find.outputs.passed }}
+    steps:
+      - name: Find the measured pull request
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          bench=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" |
+            jq -r '
+              [.[].jobs[] | select(.name | test("(^| / )bench / (plan|engine|serving)( |$)"))]
+              | map(select(.conclusion != null and .conclusion != "skipped"))
+              | if length == 0 then "skipped"
+                elif all(.conclusion == "success")
+                  and any(.name | test("(^| / )bench / (engine|serving)( |$)"))
+                then "success"
+                else "failure"
+                end
+            ')
+          [[ $bench != skipped ]] || exit 0
+
+          echo "passed=$([[ $bench == success ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+          gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" --jq '
+            first(.[] | select(.head.sha == env.COMMIT and any(.labels[]; .name == "bench")))
+            | "number=\(.number)", "base=\(.base.sha)"
+          ' >> "$GITHUB_OUTPUT"
+
+  comment:
+    needs: find
+    if: needs.find.outputs.number
+    permissions: {actions: read, contents: read, pull-requests: write}
+    concurrency:
+      group: report-${{ needs.find.outputs.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
-      # The actions that hold the Datadog keys come from the base commit, not the pull request.
-      - uses: actions/checkout@v4
+      # A privileged report executes main's actions and reads PR artifacts only as data.
+      - name: Check out trusted report code
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
-      - uses: actions/download-artifact@v4
+          persist-credentials: false
+
+      - name: Collect PR measurements
+        id: collect
+        uses: ./.github/actions/metrics/collect
         with:
-          pattern: trace-*
-          path: trace
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Publish and compare PR measurements
+        id: performance
+        uses: ./.github/actions/metrics/publish
         with:
-          pattern: sweep-*
-          path: sweep
-          merge-multiple: true
-      - id: metrics
-        uses: ./.github/actions/metrics
-      - id: performance
-        uses: ./.github/actions/datadog
-        with:
-          path: ${{ steps.metrics.outputs.path }}
-          baseline: ${{ github.event.pull_request.base.sha }}
+          path: ${{ steps.collect.outputs.path }}
+          baseline: ${{ needs.find.outputs.base }}
           api-key: ${{ secrets.DATADOG_API_KEY }}
           app-key: ${{ secrets.DATADOG_APP_KEY }}
-      - id: budgets
-        if: ${{ !cancelled() && inputs.run == 'pull-request' }}
-        run: |
-          echo "budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' .github/benchmarks.json)" >> "$GITHUB_OUTPUT"
-          # A pull request measures text generation only.
-          echo "history=$(jq -r '.["text-generation"].share' .github/dashboard/dashboards.json)" >> "$GITHUB_OUTPUT"
-      - uses: marocchino/sticky-pull-request-comment@v2
-        if: ${{ !cancelled() && inputs.run == 'pull-request' }}
-        with:
-          message: |
-            **Performance: ${{ inputs.passed && job.status || 'failure' }}** · budgets: ${{ steps.budgets.outputs.budgets }} · baseline: ${{ steps.performance.outputs.baseline || 'none' }}
 
-            [CI](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [History](${{ steps.budgets.outputs.history }})
-
-            ${{ steps.performance.outputs.regressions || ((job.status != 'success' || !inputs.passed) && 'Measurements or comparison unavailable; see CI.' || '') }}
-      # The docs show the latest serving numbers of a nightly run that passed every job.
-      - if: inputs.run != 'pull-request' && inputs.passed
+      - name: Format performance summary
+        if: ${{ !cancelled() }}
+        env:
+          CI_URL: ${{ github.event.workflow_run.html_url }}
+          PERFORMANCE: ${{ needs.find.outputs.passed == 'true' && job.status || 'failure' }}
+          BASELINE: ${{ steps.performance.outputs.baseline || 'none' }}
+          REGRESSIONS: ${{ steps.performance.outputs.regressions }}
         run: |
-          shopt -s nullglob
-          for summary in sweep/*/*/*/summary.json; do
-            # A sweep directory is `<org>--<checkpoint>/<input>-<output>/<widths>`.
-            scenario="$(basename "$(dirname "$(dirname "$summary")")")"
-            model="$(basename "$(dirname "$(dirname "$(dirname "$summary")")")" | awk -F-- '{print $1 "/" $2}')"
-            jq -c --arg model "$model" --arg scenario "$scenario" '.[] | {model: $model, scenario: $scenario,
-              concurrency: .max_concurrency, ttft_ms: .median_ttft_ms, tpot_ms: .median_tpot_ms,
-              output_tokens_per_s: .output_throughput}' "$summary"
-          done | jq -s . > serving.json
-          jq -n --slurpfile serving serving.json --arg date "$(date -u +%F)" --arg commit "$GITHUB_SHA" \
-            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            '{date: $date, commit: $commit, run: $run, serving: $serving[0]}' > nightly.json
-      - if: inputs.run != 'pull-request' && inputs.passed
-        uses: actions/upload-artifact@v4
+          budgets=$(jq -r '.budgets | to_entries | map("\(.key) \(.value)%") | join(", ")' docs/models/inventory.json)
+          history=$(jq -r '.["text-generation"].share' .github/actions/metrics/dashboard/dashboards.json)
+          report="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          if [[ $PERFORMANCE != success && -z $REGRESSIONS ]]; then
+            REGRESSIONS='Measurements or comparison unavailable; see CI and the report.'
+          fi
+
+          printf '**Performance: %s** · budgets: %s · baseline: %s\n\n[CI](%s) · [Report](%s) · [History](%s)\n\n%s\n' \
+            "$PERFORMANCE" "$budgets" "$BASELINE" "$CI_URL" "$report" "$history" "$REGRESSIONS" \
+            > "$RUNNER_TEMP/performance.md"
+
+      - name: Update performance comment
+        if: ${{ !cancelled() }}
+        uses: marocchino/sticky-pull-request-comment@v2
         with:
-          name: nightly-summary
-          path: nightly.json
-          retention-days: 90
+          header: ci-performance
+          number: ${{ needs.find.outputs.number }}
+          path: ${{ runner.temp }}/performance.md

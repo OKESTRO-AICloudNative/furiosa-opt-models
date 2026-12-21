@@ -9,11 +9,13 @@ use crate::load::Load;
 use crate::ops::index::packed::{Packed, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Scale, Squares};
 use crate::tensor::form::Weight;
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
 pub(crate) mod blocks;
+pub(crate) mod live;
 pub(crate) mod rows;
 
 axes![Strip = 64];
@@ -93,7 +95,8 @@ impl<Width: AxisName, const EPSILON: usize, X: M, T> Op<&Feature<bf16, Width, X>
 
 /// `bf16(x * rsqrt(mean(x²) + eps) * (w * (1 + scale)) + shift)` with each span's table row, FP32
 /// inside, `EPSILON` epsilon's FP32 bits and the gain `w` the checkpoint's `weight`, held as `T`.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(T))]
 pub struct AdaptiveRms<
     Width: AxisName,
     const EPSILON: usize,
@@ -145,7 +148,8 @@ where
 
 /// One modality's final norm: RMS normalization rounded to BF16, then `bf16(n * (1 + scale) +
 /// shift)` of its timestep row, `EPSILON` epsilon's FP32 bits and the gain `weight` held as `T`.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(T))]
 pub struct FinalNorm<
     Width: AxisName,
     const EPSILON: usize,
@@ -278,7 +282,7 @@ mod tests {
         async fn span_rows_modulate<T: AxisName, A: AxisName, V: AxisName>() {
             let _lease = DEVICE.lock().await;
             type Sequence<T, A, V> = Packed<T, A, V>;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let width = Hidden::SIZE;
             let inputs: Vec<bf16> =
                 random(Sequence::<T, A, V>::SIZE * width, 0x2545_f491_4f6c_dd1d)
@@ -388,7 +392,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn rounds_the_norm_before_the_modulation() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let width = Hidden::SIZE;
         let inputs: Vec<bf16> = random(Sequence::SIZE * width, 0x2545_f491_4f6c_dd1d)
             .iter()

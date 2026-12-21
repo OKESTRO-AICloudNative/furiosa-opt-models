@@ -13,8 +13,12 @@ loads or allocates it again.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, assert_never, cast
+
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+from typing_extensions import override
 
 import furiosa_opt_engine as engine
 from furiosa_opt_sglang.cache import Cache
@@ -31,6 +35,49 @@ if TYPE_CHECKING:
 TAGS: Final[tuple[Tag, ...]] = ("weights", "kv_cache")
 
 
+class Adapter(TorchMemorySaverAdapter):
+    """SGLang controls admission and tag order; this adapter moves engine storage."""
+
+    def __init__(self) -> None:
+        self.binding: tuple[Module, Callable[[], bool]] | None = None
+
+    def bind(self, module: Module, flush: Callable[[], bool]) -> None:
+        self.binding = module, flush
+
+    @override
+    def pause(self, tag: str) -> None:
+        assert self.binding is not None, "the scheduler binds memory before releasing it"
+        module, flush = self.binding
+        release(module, (tag,), flush)
+
+    @override
+    def resume(self, tag: str) -> None:
+        assert self.binding is not None, "the scheduler binds memory before restoring it"
+        module, _ = self.binding
+        resume(module, (tag,))
+
+    @property
+    @override
+    def enabled(self) -> bool:
+        return True
+
+    @override
+    def configure_subprocess(self) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    @override
+    def region(self, tag: str, enable_cpu_backup: bool = False) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    @override
+    def cuda_graph(self, **kwargs: None) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    @override
+    def disable(self) -> AbstractContextManager[None]:
+        return nullcontext()
+
+
 def served(module: Module) -> tuple[Model, Decoder, Cache]:
     """The model `module` serves, the decoder that holds its weights and the token pool that holds
     its cache storage."""
@@ -39,6 +86,21 @@ def served(module: Module) -> tuple[Model, Decoder, Cache]:
             return model, decoder, cache
         case _:
             raise NotImplementedError("the memory saver moves the memory of a decoder only")
+
+
+def reload(module: Module) -> None:
+    """Load the checkpoint again, keeping the old host copy until the new weights load."""
+    if "weights" in module.asleep:
+        raise RuntimeError("resume the weights first")
+    model, decoder, _ = served(module)
+    mapped = decoder.checkpoint.mapped()
+    copy = mapped.read() if decoder.copy is not None else None
+    decoder.device.synchronize()
+    released = replace(decoder, weights=None)
+    module.loaded = replace(model, core=released)
+    del model, decoder
+    loaded = replace(released, copy=copy).loaded(mapped if copy is None else copy)
+    module.loaded = replace(module.loaded, core=loaded)
 
 
 def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bool]) -> None:
@@ -59,7 +121,7 @@ def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bo
                 module.asleep[tag] = Storage(cache.storage.spec, cache.storage.blocks)
                 cache.storage = None
             case "weights":
-                module.loaded = replace(model, core=replace(decoder, model=None, copy=None))
+                module.loaded = replace(model, core=replace(decoder, weights=None, copy=None))
                 module.asleep[tag] = Weights(decoder.copy)
                 # Resumed from the files, the weights may no longer be those the cached rows hold.
                 if decoder.copy is None and "kv_cache" not in module.asleep and not flush():
@@ -80,7 +142,7 @@ def resume(module: Module, tags: Collection[str] | None) -> None:
                 source = decoder.checkpoint.mapped() if copy is None else copy
                 module.loaded = replace(model, core=replace(decoder, copy=copy).loaded(source))
             case Storage(spec, blocks):
-                cache.storage = engine.decoder.Cache(spec, blocks)
+                cache.storage = engine.decoder.Cache(spec, decoder.device, blocks)
             case None:
                 continue
             case _:

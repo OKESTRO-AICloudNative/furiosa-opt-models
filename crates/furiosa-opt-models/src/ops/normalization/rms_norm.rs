@@ -4,6 +4,7 @@ use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TilePa
 use crate::Op;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::tensor::form::Weight;
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -15,7 +16,8 @@ pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 /// BF16 rows times learned weights, divided by sqrt(mean(x²) + epsilon).
 /// EPSILON stores the FP32 bit pattern in a usize const parameter.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Parameter))]
 pub struct RmsNorm<
     Width: AxisName,
     const EPSILON: usize = { self::EPSILON },
@@ -204,8 +206,10 @@ where
     }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M> Op<&HbmTensor<bf16, Chips, m![Width]>>
-    for RmsNorm<Width, EPSILON, Chips>
+impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
+    Op<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+where
+    Parameter: Learned<Width, Chips>,
 {
     type Output = HbmTensor<bf16, Chips, m![Width]>;
 
@@ -849,7 +853,7 @@ mod tests {
     /// Against the definition on the host, per row. The small scale shrinks the mean square to
     /// epsilon's order, so an epsilon added once per slice instead of once overall fails loudly.
     async fn matches_the_definition_over<Width: AxisName, Count: AxisName>() {
-        let mut device = Device::new(normalized.topology()).unwrap();
+        let mut device = crate::tests::open(normalized.topology());
         for scale in [1.0f32, 1e-3] {
             let values = values(Count::SIZE, Width::SIZE, scale);
             let scales = scales(Width::SIZE);
@@ -884,12 +888,14 @@ mod tests {
     #[tokio::test]
     async fn matches_the_definition() {
         matches_the_definition_over::<Hidden<1024>, Eight>().await;
+        matches_the_definition_over::<Hidden<128>, crate::tensor::axis::Rows<2>>().await;
     }
 
     /// Sixteen rows preserve independent statistics across all 256 feature slices.
     #[tokio::test]
     async fn sixteen_rows_match_the_definition() {
         matches_the_definition_over::<Hidden<4096>, Sixteen>().await;
+        matches_the_definition_over::<Hidden<128>, Sixteen>().await;
     }
 
     #[device(chip = 1)]
@@ -911,7 +917,7 @@ mod tests {
     /// in, against the definition on the host. Mean squares differ from row to row, and the
     /// small scale shrinks them to epsilon's order.
     async fn normalizes_each_head_of<Kv: AxisName, Group: AxisName, H: AxisName>() {
-        let mut device = Device::new(heads.topology()).unwrap();
+        let mut device = crate::tests::open(heads.topology());
         let live = count(Sixteen::SIZE).to_hbm(&mut device.pdma).await.unwrap();
         for scale in [1.0f32, 1e-3] {
             let values: Vec<bf16> = random(
@@ -980,7 +986,7 @@ mod tests {
         round: fn(f32) -> f32,
     ) {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let inputs: Vec<f32> = residual(R::SIZE, W::SIZE).into_iter().map(round).collect();
         let weight: Vec<bf16> = random(W::SIZE, 0x9e37_79b9_7f4a_7c15)
             .iter()

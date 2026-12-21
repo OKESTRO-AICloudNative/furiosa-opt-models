@@ -8,6 +8,7 @@ use crate::load::LoadError;
 use crate::modules::generic::collection::View;
 use crate::ops::pointwise::cast::Convert;
 use crate::tensor::mapping::Packet;
+use crate::tensor::memory::residency::Residency;
 use core::borrow::Borrow;
 use core::f32::consts::FRAC_PI_2;
 use core::f32::consts::TAU;
@@ -25,6 +26,10 @@ use crate::tensor::{live::Live, mapping::Rows as Layout};
 use crate::ops::pointwise::multiply::QueryScale;
 use crate::tensor::axis;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
+pub(crate) use normalized_heads::NormalizedHeads;
+
+mod ahead;
+mod normalized_heads;
 
 // The rotation pairs each position with the one a half-head away: `Half` is the half a value is
 // read from, `OutputHalf` the half it is rotated into, `Row` its position within either.
@@ -329,8 +334,9 @@ type CoefficientSlices<Rows, Rotated, Chips = Chip> =
 
 /// Produce each row's rotation from the frequency of each rotated coordinate and the row's token
 /// position; each constant is held as `T`: the HBM tensor, or a borrow of it in a borrowed tree.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
 #[load(tree)]
+#[residency(children(T))]
 pub struct Coefficients<Rotated: AxisName, Chips: M = Chip, T = Parameters<Rotated, Chips>> {
     /// The first input half's coefficients.
     low: Component<T>,
@@ -342,8 +348,9 @@ pub struct Coefficients<Rotated: AxisName, Chips: M = Chip, T = Parameters<Rotat
 }
 
 /// The constants of one half's coefficients: the sine of each angle times `sign` plus `phase`.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
 #[load(tree)]
+#[residency(children(T))]
 pub struct Component<T> {
     /// Phase shifts in radians.
     phase: T,
@@ -638,6 +645,470 @@ mod tests {
     use crate::tests::DEVICE;
     use std::iter;
 
+    mod live_heads {
+        //! Bounded HBM head normalization and rotary, checked with synthetic inputs and an FP64 oracle.
+
+        use crate::Module;
+        use crate::ops::attention::full::HeadNorm;
+        use crate::ops::rotary::{Rotary, Rotation};
+        use crate::tensor::axis::Rows;
+        use crate::tensor::live::Live;
+        use crate::tensor::parallel::Shard;
+        use crate::tensor::scalar::Value;
+        use crate::tests::DEVICE;
+        use furiosa_opt_std::prelude::*;
+        use furiosa_opt_std::runtime::{HbmBuffer, launch};
+        use std::marker::PhantomData;
+
+        axes![Head = 128, Rotated = 96, Width = 1792];
+        type Count = Rows<41984>;
+        type Chips = m![{ Symbol<Shard<4>> }];
+        type Data = HbmTensor<bf16, Chips, m![Count, Width]>;
+        type Gain = HbmTensor<f32, Chips, m![Head]>;
+        type Epsilon = HbmTensor<f32, Chips, m![1]>;
+        type Norm = HeadNorm<Head, Chips, Gain, Epsilon, EPSILON, Rotated>;
+        type Positions = Rotation<Head, Chips, Count>;
+        type Outputs = (Data, Data, Data, Data);
+        type Inputs<'a> = (
+            &'a Data,
+            &'a Data,
+            &'a Positions,
+            &'a Value<Chips>,
+            &'a Value<Chips>,
+        );
+        const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+        const POISON: u16 = 0x7fc1;
+        const LIMIT: f64 = 1e-2;
+        const HEADS: usize = Width::SIZE / Head::SIZE;
+        const PATTERNS: usize = 17;
+        const PHASES: usize = 13;
+
+        #[derive(DeviceSend)]
+        struct Qk {
+            query: Norm,
+            key: Norm,
+        }
+
+        impl Qk {
+            fn write(
+                &self,
+                device: &mut Device,
+                interval: Live<(), Count>,
+                (query, key, positions): (&Data, &Data, &Positions),
+                (nq, nk, rq, rk): &mut Outputs,
+            ) {
+                self.query.write_live(device, interval.with(query), nq);
+                self.key.write_live(device, interval.with(key), nk);
+                Rotary::<Head, Head, bf16, Chips>::new().write_live(
+                    device,
+                    (interval.with((&*nq, &*nk)), positions),
+                    (rq, rk),
+                );
+            }
+        }
+
+        impl<'a> Module<Inputs<'a>, (), &'a mut Outputs> for Qk {
+            type Output = ();
+
+            fn forward(
+                &self,
+                device: &mut Device,
+                _: (),
+                output: &'a mut Outputs,
+                input: Inputs<'a>,
+            ) {
+                let (query, key, positions, start, count) = input;
+                let interval = Live::<(), Count>::all()
+                    .subrange(start.extent::<m![Count]>(), count.extent::<m![Count]>());
+                self.write(device, interval, (query, key, positions), output);
+            }
+        }
+
+        struct Oracle {
+            normalized: Vec<bf16>,
+            rotated: Vec<bf16>,
+        }
+
+        impl Oracle {
+            fn new() -> Self {
+                let mut normalized = vec![bf16::from_f32(0.0); 2 * 4 * PATTERNS * Head::SIZE];
+                for kind in 0..2 {
+                    for chip in 0..4 {
+                        for pattern in 0..PATTERNS {
+                            let square = (0..128)
+                                .map(|d| f64::from(sample(kind, pattern, d).to_f32()).powi(2))
+                                .sum::<f64>()
+                                / 128.0;
+                            let inverse =
+                                1.0 / (square + f64::from(f32::from_bits(EPSILON as u32))).sqrt();
+                            for d in 0..128 {
+                                let value = f64::from(sample(kind, pattern, d).to_f32())
+                                    * inverse
+                                    * f64::from(gain(kind, chip, d));
+                                normalized[Self::norm_at(kind, chip, pattern, paired(d))] =
+                                    rounded(value);
+                            }
+                        }
+                    }
+                }
+                let mut rotated = vec![bf16::from_f32(0.0); 2 * 4 * PATTERNS * PHASES * Head::SIZE];
+                for kind in 0..2 {
+                    for chip in 0..4 {
+                        for pattern in 0..PATTERNS {
+                            for class in 0..PHASES {
+                                let position = coordinates(class);
+                                for angle in 0..64 {
+                                    let low = f64::from(
+                                        normalized[Self::norm_at(kind, chip, pattern, angle)]
+                                            .to_f32(),
+                                    );
+                                    let high = f64::from(
+                                        normalized[Self::norm_at(kind, chip, pattern, 64 + angle)]
+                                            .to_f32(),
+                                    );
+                                    let (cosine, sine) = if angle < 48 {
+                                        let phase = position[angle / 16]
+                                            / 10000_f64.powf((angle % 16) as f64 / 16.0);
+                                        (
+                                            f64::from(rounded(phase.cos()).to_f32()),
+                                            f64::from(rounded(phase.sin()).to_f32()),
+                                        )
+                                    } else {
+                                        (1.0, 0.0)
+                                    };
+                                    rotated[Self::rope_at(kind, chip, pattern, class, angle)] =
+                                        rounded(low * cosine - high * sine);
+                                    rotated
+                                        [Self::rope_at(kind, chip, pattern, class, 64 + angle)] =
+                                        rounded(low * sine + high * cosine);
+                                }
+                            }
+                        }
+                    }
+                }
+                Self {
+                    normalized,
+                    rotated,
+                }
+            }
+
+            fn norm_at(kind: usize, chip: usize, pattern: usize, d: usize) -> usize {
+                ((kind * 4 + chip) * PATTERNS + pattern) * 128 + d
+            }
+
+            fn rope_at(kind: usize, chip: usize, pattern: usize, class: usize, d: usize) -> usize {
+                (((kind * 4 + chip) * PATTERNS + pattern) * PHASES + class) * 128 + d
+            }
+
+            fn row(&self, plane: usize, chip: usize, row: usize, head: usize) -> &[bf16] {
+                let pattern = (row * 3 + head * 5 + chip * 7) % PATTERNS;
+                let at = if plane < 2 {
+                    Self::norm_at(plane, chip, pattern, 0)
+                } else {
+                    Self::rope_at(plane - 2, chip, pattern, row % PHASES, 0)
+                };
+                let table = if plane < 2 {
+                    &self.normalized
+                } else {
+                    &self.rotated
+                };
+                &table[at..at + 128]
+            }
+        }
+
+        #[device(chip = 4)]
+        fn live_qk(device: &mut Device, module: &Qk, input: Inputs<'_>, output: &mut Outputs) {
+            module.forward(device, (), output, input);
+        }
+
+        // Independent piecewise permutation, rather than calling the production pairing helper.
+        fn paired(d: usize) -> usize {
+            match d {
+                0..48 => d,
+                48..96 => d + 16,
+                96..112 => d - 48,
+                _ => d,
+            }
+        }
+
+        fn rounded(value: f64) -> bf16 {
+            bf16::from_f32(value as f32)
+        }
+
+        fn sample(kind: usize, pattern: usize, original: usize) -> bf16 {
+            bf16::from_f32(
+                (((pattern * 5 + original * 3 + kind * 11) % 31) as f32 / 16.0 - 15.0 / 16.0)
+                    * 2.0_f32.powi((pattern % 5) as i32 - 2),
+            )
+        }
+
+        fn gain(kind: usize, chip: usize, original: usize) -> f32 {
+            1.0 + ((original * 7 + chip * 3 + kind * 5) % 19) as f32 / 32.0
+        }
+
+        fn coordinates(class: usize) -> [f64; 3] {
+            [
+                0.25 + class as f64 / 8.0,
+                -1.0 - class as f64 / 16.0,
+                1.0 + class as f64 / 4.0,
+            ]
+        }
+
+        fn touched(start: usize, count: usize, tile: usize) -> std::ops::Range<usize> {
+            if count == 0 {
+                return start..start;
+            }
+            start / tile * tile..(start + count).div_ceil(tile) * tile
+        }
+
+        async fn scalar(device: &mut Device, n: usize) -> Value<Chips> {
+            HostTensor::<i32, m![{ Chips }, 1]>::from_vec([n as i32; 4])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap()
+        }
+
+        async fn module(device: &mut Device) -> Qk {
+            let mut norms = Vec::new();
+            for kind in 0..2 {
+                let mut weights = vec![0.0; 4 * 128];
+                for chip in 0..4 {
+                    for d in 0..128 {
+                        weights[chip * 128 + paired(d)] = gain(kind, chip, d);
+                    }
+                }
+                norms.push(HeadNorm {
+                    weight: HostTensor::<f32, m![{ Chips }, Head]>::from_vec(weights)
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                    epsilon: HostTensor::<f32, m![{ Chips }, 1]>::from_vec(
+                        [f32::from_bits(EPSILON as u32); 4],
+                    )
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap(),
+                    head: PhantomData,
+                });
+            }
+            Qk {
+                key: norms.pop().unwrap(),
+                query: norms.pop().unwrap(),
+            }
+        }
+
+        async fn positions(device: &mut Device) -> Positions {
+            // Production table arithmetic is FP32 before rounding. The oracle above uses independent
+            // FP64 trigonometry and pair equations; it does not read these tables or call rotary code.
+            let mut low = vec![bf16::from_f32(0.0); Count::SIZE * 128];
+            let mut high = low.clone();
+            for row in 0..Count::SIZE {
+                let position = coordinates(row % PHASES);
+                for angle in 0..64 {
+                    let (cosine, sine) = if angle < 48 {
+                        let phase = position[angle / 16] as f32
+                            * (1.0 / 10000_f32.powf((angle % 16) as f32 / 16.0));
+                        (bf16::from_f32(phase.cos()), bf16::from_f32(phase.sin()))
+                    } else {
+                        (bf16::from_f32(1.0), bf16::from_f32(0.0))
+                    };
+                    low[row * 128 + angle] = cosine;
+                    low[row * 128 + 64 + angle] = sine;
+                    high[row * 128 + angle] = bf16::from_bits(sine.to_bits() ^ 0x8000);
+                    high[row * 128 + 64 + angle] = cosine;
+                }
+            }
+            let low = HostTensor::<bf16, m![{ Chips }, Count, Head]>::from_vec(low.repeat(4))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let high = HostTensor::<bf16, m![{ Chips }, Count, Head]>::from_vec(high.repeat(4))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            // A shared host image is replicated to the selected chips.
+            Positions { low, high }
+        }
+
+        async fn input(
+            device: &mut Device,
+            kind: usize,
+            initialized: std::ops::Range<usize>,
+        ) -> Data {
+            let mut image = vec![bf16::from_bits(POISON); 4 * Count::SIZE * Width::SIZE];
+            for chip in 0..4 {
+                for row in initialized.clone() {
+                    for head in 0..HEADS {
+                        let at = (chip * Count::SIZE + row) * Width::SIZE + head * 128;
+                        let pattern = (row * 3 + head * 5 + chip * 7) % PATTERNS;
+                        for d in 0..128 {
+                            image[at + paired(d)] = sample(kind, pattern, d);
+                        }
+                    }
+                }
+            }
+            HostTensor::<bf16, m![{ Chips }, Count, Width]>::from_vec(image)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap()
+        }
+
+        async fn output(device: &mut Device) -> Data {
+            let buffer = HbmBuffer::alloc_shared(device, Count::SIZE * Width::SIZE * 2).unwrap();
+            let mut output: Data = buffer.try_into().unwrap();
+            HostTensor::<bf16, m![{ Chips }, Count, Width]>::from_vec(vec![
+                bf16::from_bits(POISON);
+                4 * Count::SIZE
+                    * Width::SIZE
+            ])
+            .to_hbm(&mut device.pdma)
+            .output(&mut output)
+            .await
+            .unwrap();
+            output
+        }
+
+        async fn check(
+            device: &mut Device,
+            buffers: Outputs,
+            start: usize,
+            count: usize,
+            oracle: &Oracle,
+        ) {
+            for (plane, tensor) in [buffers.0, buffers.1, buffers.2, buffers.3]
+                .into_iter()
+                .enumerate()
+            {
+                let buffer = tensor.into_buffer();
+                let written = touched(start, count, if plane < 2 { 1024 } else { 256 });
+                let (mut error, mut norm) = ([0.0_f64; 4 * HEADS], [0.0_f64; 4 * HEADS]);
+                let mut worst = 0.0_f64;
+                for first in (0..Count::SIZE).step_by(256) {
+                    let rows = (Count::SIZE - first).min(256);
+                    let bytes = buffer
+                        .slice(
+                            ..,
+                            first * Width::SIZE * 2..(first + rows) * Width::SIZE * 2,
+                        )
+                        .unwrap()
+                        .to_host(&mut device.pdma)
+                        .await
+                        .unwrap();
+                    for chip in 0..4 {
+                        for local in 0..rows {
+                            let row = first + local;
+                            let at = (chip * rows + local) * Width::SIZE * 2;
+                            for head in 0..HEADS {
+                                let expected = oracle.row(plane, chip, row, head);
+                                for (d, want) in expected.iter().enumerate() {
+                                    let at = at + (head * 128 + d) * 2;
+                                    let bits = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                                    if !written.contains(&row) {
+                                        assert_eq!(
+                                            bits, POISON,
+                                            "plane {plane}, chip {chip}, untouched row {row}, head {head}, dim {d}"
+                                        );
+                                        continue;
+                                    }
+                                    let got = f64::from(bf16::from_bits(bits).to_f32());
+                                    assert!(
+                                        got.is_finite(),
+                                        "plane {plane}, chip {chip}, row {row}, head {head}, dim {d}"
+                                    );
+                                    let want = f64::from(want.to_f32());
+                                    let diff = got - want;
+                                    let group = chip * HEADS + head;
+                                    error[group] += diff * diff;
+                                    norm[group] += want * want;
+                                    worst = worst.max(diff.abs());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut maximum = 0.0_f64;
+                for group in 0..4 * HEADS {
+                    if count == 0 {
+                        continue;
+                    }
+                    let relative = (error[group] / norm[group]).sqrt();
+                    assert!(
+                        relative < LIMIT,
+                        "plane {plane}, group {group}: relative L2 {relative}, start {start}, count {count}"
+                    );
+                    maximum = maximum.max(relative);
+                }
+                eprintln!(
+                    "Live QK start {start}, count {count}, plane {plane}: rL2 {maximum:.6e}, worst abs {worst:.6e}; all {} values/tails checked",
+                    4 * Count::SIZE * Width::SIZE
+                );
+            }
+        }
+
+        async fn check_live_case(start: usize, count: usize) {
+            let _lease = DEVICE.lock().await;
+            let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
+            let module = module(&mut device).await;
+            let positions = positions(&mut device).await;
+            let oracle = Oracle::new();
+            let initialized = touched(start, count, 1024);
+            let query = input(&mut device, 0, initialized.clone()).await;
+            let key = input(&mut device, 1, initialized).await;
+            let origin = scalar(&mut device, start).await;
+            let length = scalar(&mut device, count).await;
+            let mut outputs = (
+                output(&mut device).await,
+                output(&mut device).await,
+                output(&mut device).await,
+                output(&mut device).await,
+            );
+            launch(
+                live_qk,
+                (
+                    &mut device,
+                    &module,
+                    (&query, &key, &positions, &origin, &length),
+                    &mut outputs,
+                ),
+            )
+            .await
+            .unwrap();
+            check(&mut device, outputs, start, count, &oracle).await;
+        }
+
+        // One compiled entry shared across six independent cases so 4-chip runs overlap on an
+        // 8-chip host: empty, grow/shrink primary work, nonzero origin, and partial-edge behavior.
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_preserves_rows_when_empty() {
+            check_live_case(41984, 0).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_37888_rows() {
+            check_live_case(0, 37888).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_39936_rows() {
+            check_live_case(0, 39936).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_38912_rows() {
+            check_live_case(0, 38912).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_nonzero_origin() {
+            check_live_case(1024, 1024).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_single_edge_row() {
+            check_live_case(1025, 1).await;
+        }
+    }
+
     axes![Groups = 2];
 
     type QueryRows<Count> = HbmTensor<bf16, Chip, m![Count, KvHeads, Groups, Head]>;
@@ -759,7 +1230,7 @@ mod tests {
     async fn matches_position_coefficients() {
         axes![Full = 256, Partial = 512];
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(positioned.topology()).unwrap();
+        let mut device = crate::tests::open(positioned.topology());
         check_coefficients::<Head, Head>(&mut device, 1.0).await;
         check_coefficients::<Full, Full>(&mut device, 1.0).await;
         check_coefficients::<Partial, Head>(&mut device, 1.0).await;
@@ -857,7 +1328,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn matches_rotation() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(forward.topology()).unwrap();
+        let mut device = crate::tests::open(forward.topology());
         check_rotation::<Single>(&mut device).await;
         check_rotation::<Rows<32>>(&mut device).await;
         check_rotation::<Rows<64>>(&mut device).await;
@@ -931,7 +1402,7 @@ mod tests {
     async fn rounds_products_before_adding() {
         axes![Full = 256, Partial = 512];
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(rotate.topology()).unwrap();
+        let mut device = crate::tests::open(rotate.topology());
         check_products::<Full, Full>(&mut device).await;
         check_products::<Partial, Head>(&mut device).await;
     }
@@ -951,7 +1422,7 @@ type HeadTile<Heads, Head, D = bf16, Chips = Chip> =
 
 /// Rotate the first Rotated/2 pairs across the two Head/2 halves by each row's rotation; `D` is
 /// the element type of the rotated key output.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
 pub struct Rotary<Head: AxisName, Rotated: AxisName = Head, D: Scalar = bf16, Chips: M = Chip>(
     PhantomData<(Head, Rotated, D, Chips)>,
 );
@@ -1038,6 +1509,80 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
             Heads::<Width, R, Head, Chips, _>(PhantomData).forward(&mut *device, (query, rotation)),
             Heads::<Width, R, Head, Chips, _>(PhantomData).forward(device, (key, rotation)),
         )
+    }
+}
+
+/// Rotate the HBM query/key tiles intersecting one shared live interval.
+///
+/// Partial edge tiles must also be initialized in both inputs. The row tile has
+/// `2 * (256 / next_power_of_two((Width / Head) / kept)) * depth` rows, where
+/// `kept = max(1, 256 / Head)` and `depth` is 8 for heads at most 64 wide, otherwise 4.
+/// The returned interval remains exactly the input interval; aligned intervals touch no
+/// surrounding rows. Empty work reads neither tensors nor coefficient tables.
+impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
+    crate::Op<(
+        Live<
+            (
+                &HbmTensor<bf16, Chips, m![R, Width]>,
+                &HbmTensor<bf16, Chips, m![R, Width]>,
+            ),
+            R,
+        >,
+        &Rotation<Head, Chips, R>,
+    )> for Rotary<Head, Head, bf16, Chips>
+{
+    type Output = Live<
+        (
+            HbmTensor<bf16, Chips, m![R, Width]>,
+            HbmTensor<bf16, Chips, m![R, Width]>,
+        ),
+        R,
+    >;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation): (
+            Live<
+                (
+                    &HbmTensor<bf16, Chips, m![R, Width]>,
+                    &HbmTensor<bf16, Chips, m![R, Width]>,
+                ),
+                R,
+            >,
+            &Rotation<Head, Chips, R>,
+        ),
+    ) -> Self::Output {
+        let (mut query, mut key) = (HbmTensor::new(), HbmTensor::new());
+        self.write_live(device, (input, rotation), (&mut query, &mut key))
+            .with((query, key))
+    }
+}
+
+impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
+    /// Write rotated Q/K into caller-owned HBM storage. Only tiles intersecting the live
+    /// interval are written; all other rows retain their bytes. The edge-padding contract
+    /// is the same as the HBM Live `Op` implementation. Input tiles and their coefficient
+    /// tables prefetch together.
+    pub fn write_live<Width: AxisName, R: AxisName>(
+        &self,
+        device: &mut Device,
+        (input, rotation): (
+            Live<
+                (
+                    &HbmTensor<bf16, Chips, m![R, Width]>,
+                    &HbmTensor<bf16, Chips, m![R, Width]>,
+                ),
+                R,
+            >,
+            &Rotation<Head, Chips, R>,
+        ),
+        output: (
+            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+        ),
+    ) -> Live<(), R> {
+        ahead::write_live(device, (input, rotation), output)
     }
 }
 
@@ -2330,7 +2875,7 @@ pub mod group {
         async fn loads_every_positions_rotation() {
             type Rotation = SplitHalf<Head, Table<Position, super::super::Row<Head>>>;
             let _lease = crate::tests::DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let pairs: Vec<f64> = (0..Head::SIZE / 2)
                 .map(|pair| 1e4f64.powf(-2.0 * pair as f64 / Head::SIZE as f64))
                 .collect();
@@ -2361,7 +2906,6 @@ pub mod group {
             }
         }
         #[tokio::test(flavor = "current_thread")]
-        #[ignore = "opens a device"]
         async fn loads_llama3_scaled_rotation_coefficients() {
             let _lease = crate::tests::DEVICE.lock().await;
             let config = serde_json::json!({
@@ -2373,7 +2917,7 @@ pub mod group {
             });
             let directory = tempfile::tempdir().unwrap();
             let checkpoint = Checkpoint::new(directory.path(), Some(config)).unwrap();
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let rotation: SplitHalf<LlamaHead, Table<LlamaPosition, super::super::Row<LlamaHead>>> =
                 checkpoint.load(&mut device).unwrap();
             let table = rotation
@@ -2522,7 +3066,7 @@ mod frequencies {
             "rope_type": "proportional", "rope_theta": 1e4, "factor": 2.0,
         }});
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(super::tests::positioned.topology()).unwrap();
+        let mut device = crate::tests::open(super::tests::positioned.topology());
         let coefficients = super::tests::coefficients::<Head>(&mut device, 1.0).await;
         for (document, original, admitted) in [
             (yarn, 16384, 262144),
@@ -2709,7 +3253,7 @@ mod frequencies {
         });
         let linear = json!({"rope_type": "linear", "factor": 3.2});
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(super::tests::positioned.topology()).unwrap();
+        let mut device = crate::tests::open(super::tests::positioned.topology());
         for (rope, golden) in [(yarn, YARN), (linear, LINEAR)] {
             let document = json!({"rope_theta": 1e6, "rope_scaling": rope});
             let spectrum: Spectrum = parse(&document).unwrap();

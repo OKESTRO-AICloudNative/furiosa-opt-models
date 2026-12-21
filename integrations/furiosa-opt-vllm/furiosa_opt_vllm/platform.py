@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, final
 
+import psutil
 import torch
 from pydantic import ValidationError
 from typing_extensions import override
@@ -16,11 +17,13 @@ from furiosa_opt_vllm.admission import (
     CONTRACTS,
     Refused,
     adapters,
+    decoder_options,
+    encoder_options,
     offload,
-    options,
     speculative,
     verify_checkpoint,
 )
+from furiosa_opt_vllm.encoder_adapter import adapter_for
 
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
@@ -58,6 +61,13 @@ class FuriosaPlatform(Platform):
     @override
     def get_device_name(cls, device_id: int = 0) -> str:
         return "rngd"
+
+    @classmethod
+    @override
+    def get_current_memory_usage(cls, device: torch.device | str | int | None = None) -> int:
+        # Framework tensors and streamed host sources use process memory. The engine accounts
+        # for its NPU allocations separately, on the context owning those chips.
+        return psutil.Process().memory_info().rss
 
     @classmethod
     @override
@@ -107,8 +117,30 @@ class FuriosaPlatform(Platform):
         # count, every CPU by default, on which each later sampling kernel waits for busy cores.
         os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if model_config:
+            import furiosa_opt_engine as engine
+
             recurrent_state(model_config, vllm_config.cache_config)
-            verify_checkpoint(model_config, vllm_config.load_config, "model", options(vllm_config))
+            if vllm_config.is_mm_encoder_only:
+                # Fail before checkpoint verification may access or download weights.
+                try:
+                    _ = adapter_for(model_config.architectures)
+                except NotImplementedError as error:
+                    raise Refused("model", str(error)) from None
+                encoder_loads = encoder_options(vllm_config)
+                verify_checkpoint(
+                    model_config,
+                    vllm_config.load_config,
+                    "model",
+                    lambda ckpt: engine.Encoder(ckpt, **encoder_loads),
+                )
+            else:
+                decoder_loads = decoder_options(vllm_config)
+                verify_checkpoint(
+                    model_config,
+                    vllm_config.load_config,
+                    "model",
+                    lambda ckpt: engine.Decoder(ckpt, **decoder_loads),
+                )
             adapters(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"

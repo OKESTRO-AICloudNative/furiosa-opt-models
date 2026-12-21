@@ -2,10 +2,12 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Positions queries and keys after projection; values keep their original representation.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Projection, Position))]
 pub struct Positioned<Projection, Position> {
     #[load(rename = "")]
     pub projection: Projection,
@@ -75,7 +77,7 @@ mod tests {
     #[test]
     fn uses_prepared_rotation() {
         let _lease = DEVICE.blocking_lock();
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let positioned = Positioned {
             projection: Project,
             positions: Rotate,

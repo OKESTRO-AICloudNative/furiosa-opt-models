@@ -102,8 +102,8 @@ plugins:
   - search
   - macros:
       include_yaml:
-        - benchmarks: .github/benchmarks.json
-        - dashboards: .github/dashboard/dashboards.json
+        - inventory: docs/models/inventory.json
+        - dashboards: .github/actions/metrics/dashboard/dashboards.json
       include_dir: docs/theme/partials
       module_name: docs/theme/macros
       on_undefined: strict
@@ -133,6 +133,7 @@ nav:
       - getting-started/quickstart.md
   - User guide:
       - serving/index.md
+      - serving/minimax-h3.md
       - engine/python.md
       - concepts.md
       - reference/troubleshooting.md
@@ -161,6 +162,7 @@ nav:
       - engine/frameworks.md
       - develop/testing.md
       - design/testing.md
+      - design/ci.md
   - Reference:
       - reference/python.md
       - reference/rust.md

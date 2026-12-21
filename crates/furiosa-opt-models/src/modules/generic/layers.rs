@@ -10,6 +10,7 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
 
 /// Apply each layer in order with its own state slot, unrolled.
@@ -37,7 +38,8 @@ where
 
 /// The layers of a collection applied in order, each with its own state slot; the kind `K` rolls
 /// or unrolls the loop.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(C, K))]
 pub struct Layers<C, K = Rolled> {
     #[load(rename = "")]
     pub layers: C,
@@ -46,11 +48,11 @@ pub struct Layers<C, K = Rolled> {
 }
 
 /// A device loop over the layers: one copy of a layer's code runs every trip.
-#[derive(Clone, Copy, Default, DeviceSend, Load)]
+#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct Rolled;
 
 /// Every layer's code in place: the loop unrolls before scheduling.
-#[derive(Clone, Copy, Default, DeviceSend, Load)]
+#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct Unrolled;
 
 impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
@@ -194,7 +196,7 @@ mod tests {
     #[test]
     fn gives_each_layer_its_state() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let stack = [Step, Step];
         let mut state = [Vec::new(), Vec::new()];
         assert_eq!(stack.forward(device, (), &mut state, 1), 1);
@@ -214,7 +216,7 @@ mod tests {
     #[test]
     fn preserves_iteration_states() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         struct Accumulate;
         impl<Env> Module<i32, Env, &mut i32> for Accumulate {
             type Output = i32;
@@ -245,7 +247,7 @@ mod tests {
     #[test]
     fn gives_each_layer_its_cache() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let layer = || crate::Sequential(Attend, crate::Sequential(Double, Double));
         let layers = Layers {
             layers: [layer(), layer()],

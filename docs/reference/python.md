@@ -6,11 +6,11 @@ For a walkthrough, see [Using the engine](../engine/python.md).
 
 ## Load a checkpoint
 
-`LoadOptions` checks its choices against a `Checkpoint` before any weight is read, then loads the model the registry selects onto a `Device`.
+`Checkpoint` maps a directory's config and tensors without reading weights. `Decoder` and `Encoder` check their keyword choices against a `Checkpoint` without a device, then load caller-owned `Weights` onto a `Device`.
 
 ::: furiosa_opt_engine.Checkpoint
 
-::: furiosa_opt_engine.LoadOptions
+::: furiosa_opt_engine.Weights
 
 ## Device memory
 
@@ -30,24 +30,63 @@ For a walkthrough, see [Using the engine](../engine/python.md).
 
 ## Loaded models
 
-A load returns a `Decoder`, which serves every model alike, as an object of its model type's class from the submodule of that model type.
-Every `forward` returns its device outputs once the device accepted the call; a copy of pinned `HostBuffer` memory may return before it ends, and only `Transfer.wait`, every other copy, `HbmTensor.wait` and `Device.synchronize` wait for the device ([asynchronous calls](../engine/python.md#run-calls-asynchronously)).
+Constructing `Decoder(checkpoint, ...)` selects a stateless text model executable without opening a device, and `load(checkpoint, device)` returns caller-owned `Weights`.
+Each decoder's `forward(weights, cache, requests, adapters=None)` returns its device outputs once the device accepted the call; a copy of pinned `HostBuffer` memory may return before it ends, and only `Transfer.wait`, every other copy, `HbmTensor.wait` and `Device.synchronize` wait for the device ([asynchronous calls](../engine/python.md#run-calls-asynchronously)).
 
 ::: furiosa_opt_engine.Decoder
-{% for class in decoder_classes %}
-::: furiosa_opt_engine.{{ class }}
-{% endfor %}
-A load of a vision-language model's media encoder alone (`LoadOptions.encoder()`) returns an `Encoder`, whatever its model, whose calls turn the media below into rows of the language model's width.
+
+`Encoder(checkpoint, ...)` selects a stateless media encoder directly without a device. Its `load(checkpoint, device)` returns caller-owned `Weights`, and `vision` and `audio` turn media below into rows of the language model's width.
 
 ::: furiosa_opt_engine.Encoder
 
-::: furiosa_opt_engine.vision_language.Image
+::: furiosa_opt_engine.encoder.Image
 
-::: furiosa_opt_engine.vision_language.Audio
+::: furiosa_opt_engine.encoder.Audio
+
+## Diffusion pipelines
+
+`Pipeline.check(checkpoint)` validates a MiniMax H3 checkpoint without reading weights or opening a device, and `Pipeline.load(checkpoint, device)` returns one four-chip `Pipeline` whose component views retain the same pipeline and device.
+A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result.
+`Transformer.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
+Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.
+The video result is an ongoing two-buffer decode: `wait` waits for the current group, while `to_host` advances the remaining groups and performs the original ordered stitching.
+On the thread that prepares a call or receives its result, consume or drop the handle before another call on the same pipeline. The pipeline raises `RuntimeError` if a handle still holds admission on that thread. Calling `wait()` leaves the handle active. Calls from other threads wait for admission.
+
+The synchronous callback passed to `PreparedStep.forward_cached` runs while the pipeline holds admission. A call into the same pipeline from the callback thread raises `RuntimeError`. Return from the callback before waiting for a call on another thread, since that call waits for the callback to finish.
+
+See the [H3 profile](../serving/minimax-h3.md) for supported inputs and serving.
+
+::: furiosa_opt_engine.minimax_h3.Component
+
+::: furiosa_opt_engine.minimax_h3.Pipeline
+
+::: furiosa_opt_engine.minimax_h3.Transformer
+
+::: furiosa_opt_engine.minimax_h3.TextEncoder
+
+::: furiosa_opt_engine.minimax_h3.VideoDecoder
+
+::: furiosa_opt_engine.minimax_h3.AudioDecoder
+
+::: furiosa_opt_engine.minimax_h3.PreparedStep
+
+::: furiosa_opt_engine.minimax_h3.Output
+
+::: furiosa_opt_engine.minimax_h3.PreparedText
+
+::: furiosa_opt_engine.minimax_h3.Encoded
+
+::: furiosa_opt_engine.minimax_h3.PreparedVideo
+
+::: furiosa_opt_engine.minimax_h3.VideoDecoding
+
+::: furiosa_opt_engine.minimax_h3.PreparedAudio
+
+::: furiosa_opt_engine.minimax_h3.AudioOutput
 
 ## Requests and cache
 
-A call takes one `Request` per sequence and the `Cache` they append to; `Cache(spec, blocks)` allocates the `CacheSpec` that a loaded model describes.
+A call takes one `Request` per sequence and the `Cache` they append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a `Decoder` describes.
 
 ::: furiosa_opt_engine.decoder.Request
 

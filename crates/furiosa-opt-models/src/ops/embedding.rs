@@ -13,6 +13,7 @@ use crate::specialize::index::{
 };
 use crate::tensor::form::Weight;
 use crate::tensor::mapping::{self, Clusters, Packets, Rows as Layout};
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::{
     axis::{self, Lanes},
@@ -21,7 +22,7 @@ use crate::tensor::{
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::marker::PhantomData;
 
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
@@ -29,8 +30,9 @@ use std::marker::PhantomData;
 pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
 
 /// Look up token features by a row byte offset or by token IDs.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
 #[load(tree)]
+#[residency(children(Parameter))]
 pub struct Embedding<
     Vocabulary: AxisName,
     Hidden: AxisName,
@@ -53,8 +55,8 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
 }
 
 /// A token table checked without its values, which reads them when a leaf calls it.
-pub type Table<'a, Vocabulary, Hidden, Chips> =
-    dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { m![Vocabulary, Hidden] }]>, LoadError> + 'a;
+pub type Table<'a, Vocabulary, Hidden> =
+    dyn Fn() -> Result<HostTensor<bf16, m![Vocabulary, Hidden]>, LoadError> + 'a;
 
 impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hidden, Chips> {
     /// The config's `vocab_size`: the tokens a table holds, at most `Vocabulary`.
@@ -78,7 +80,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hid
     pub fn table<'a>(
         source: &'a Checkpoint,
         context: &mut Context<'_>,
-    ) -> Result<Box<Table<'a, Vocabulary, Hidden, Chips>>, LoadError> {
+    ) -> Result<Box<Table<'a, Vocabulary, Hidden>>, LoadError> {
         let rows = Self::tokens(source, context)?;
         let (name, (dtype, shape)) = context.header(source)?;
         Checkpoint::admit_bf16(dtype, &name)?;
@@ -93,9 +95,20 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hid
         }
         Ok(Box::new(move || {
             let view = source.get(&name).expect("declared above");
-            let mut table = Checkpoint::bf16(&view, &name)?.into_owned();
-            table.resize(Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>(), 0);
-            let table = HostTensor::try_from(HostBuffer::from_vec(table.repeat(Chips::SIZE)));
+            let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
+            let table = match Checkpoint::bf16(&view, &name)? {
+                Cow::Owned(mut table) => {
+                    table.resize(total, 0);
+                    table
+                }
+                Cow::Borrowed(src) if src.len() == total => src.to_vec(),
+                Cow::Borrowed(src) => {
+                    let mut table = vec![0_u8; total];
+                    table[..src.len()].copy_from_slice(src);
+                    table
+                }
+            };
+            let table = HostTensor::try_from(HostBuffer::from_vec(table));
             table.map_err(|error| LoadError::InvalidData {
                 name: name.clone(),
                 reason: error.to_string(),
@@ -109,7 +122,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hid
 impl<'a, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Load<&'a Checkpoint>
     for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
-    Parameter: for<'t> Load<&'t Table<'t, Vocabulary, Hidden, Chips>>,
+    Parameter: for<'t> Load<&'t Table<'t, Vocabulary, Hidden>>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
@@ -130,10 +143,7 @@ impl<'t, 's, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: 'stati
         &'s Checkpoint,
     )> for &'t mut Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
-    for<'u> &'u mut Parameter: Load<(
-        &'u mut Parameter,
-        HostTensor<bf16, m![{ Chips }, { m![Vocabulary, Hidden] }]>,
-    )>,
+    for<'u> &'u mut Parameter: Load<(&'u mut Parameter, HostTensor<bf16, m![Vocabulary, Hidden]>)>,
 {
     fn load(
         context: &mut Context<'_>,
@@ -682,7 +692,7 @@ mod tests {
     /// Eight tokens' rows are written each in its own hidden row, bit for bit.
     #[tokio::test]
     async fn gathers_a_row_per_token() {
-        let mut device = Device::new(forward.topology()).unwrap();
+        let mut device = crate::tests::open(forward.topology());
         let values = table::<Served>();
         let rows = [23, 5, 61, 0, 40, 7, 63, 12];
         let embedding =
@@ -738,7 +748,7 @@ mod tests {
     /// On two chips each holding the table and the ids, each chip gathers the rows one chip does.
     #[tokio::test]
     async fn gathers_on_every_chip_of_a_placement() {
-        let mut device = Device::new(forward_two.topology()).unwrap();
+        let mut device = crate::tests::open(forward_two.topology());
         let values = table::<Served>();
         let rows = [23, 5, 61, 0, 40, 7, 63, 12];
         let embedding = Embedding::<Table, Served, Two> {
@@ -809,7 +819,7 @@ mod tests {
     /// block and a short rest.
     #[tokio::test]
     async fn launches_on_every_chip_of_a_placement() {
-        let mut device = Device::new(launch_two.topology()).unwrap();
+        let mut device = crate::tests::open(launch_two.topology());
         let values = table::<Model>();
         let tokens: Vec<i32> = (0..Capacity::SIZE)
             .map(|row| ((row * 37 + 11) % Table::SIZE) as i32)
@@ -869,7 +879,7 @@ mod tests {
     /// A 5120-wide row spans 320 slices, exceeding one gather instruction's slice count.
     #[tokio::test]
     async fn gathers_a_width_the_monolithic_geometry_cannot_lay_out() {
-        let mut device = Device::new(forward.topology()).unwrap();
+        let mut device = crate::tests::open(forward.topology());
         let values = table::<Wide>();
         let row = 41;
         let embedding = embedding::<Table, Wide>(&mut device, HostTensor::from_vec(values.clone()))
@@ -928,7 +938,7 @@ mod tests {
     /// their table row bit for bit in the decoder's feature mapping.
     #[tokio::test]
     async fn writes_the_rows_of_live_tokens() {
-        let mut device = Device::new(live.topology()).unwrap();
+        let mut device = crate::tests::open(live.topology());
         let values = table::<Served>();
         let tokens: Vec<usize> = (0..Sixteen::SIZE)
             .map(|row| (row * 37 + 11) % Table::SIZE)

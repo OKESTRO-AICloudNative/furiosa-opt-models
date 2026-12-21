@@ -9,10 +9,14 @@ use furiosa_opt_std::prelude::*;
 use crate::load::quantization::fp8 as online;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::tensor::memory::Memory;
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 
 pub mod fp8;
+pub mod grouped;
 pub mod nvfp4;
+pub mod rounded;
+pub mod sharded;
 pub mod split;
 
 /// Codes of `E` in [output, input] order with one `S` scale for each block of them, the scales
@@ -531,7 +535,8 @@ impl<In: AxisName, Out: AxisName, C, W, T> Nvfp4<In, Out, C, W, T> {
 
 /// Retained parameter of shape `S` on chips `Chips`, held as `T`: its BF16 HBM tensor, a borrow
 /// of it in a borrowed tree, or the codes and scales of a quantized form.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(T))]
 pub struct Weight<S: M, Chips: M = m![1], T = HbmTensor<bf16, Chips, S>> {
     #[load(rename = "")]
     tensor: T,
@@ -567,15 +572,11 @@ impl<S: M, Chips: M, T> Weight<S, Chips, T> {
 }
 
 /// A parameter whose value is built on host, as a computed one's is, held as its tensor is.
-impl<S: M + 'static, Chips: M + 'static, T> Load<HostTensor<bf16, m![{ Chips }, { S }]>>
-    for Weight<S, Chips, T>
+impl<S: M + 'static, Chips: M + 'static, E: M, T> Load<HostTensor<bf16, E>> for Weight<S, Chips, T>
 where
-    T: Load<HostTensor<bf16, m![{ Chips }, { S }]>>,
+    T: Load<HostTensor<bf16, E>>,
 {
-    fn load(
-        context: &mut Context<'_>,
-        host: HostTensor<bf16, m![{ Chips }, { S }]>,
-    ) -> Result<Self, LoadError> {
+    fn load(context: &mut Context<'_>, host: HostTensor<bf16, E>) -> Result<Self, LoadError> {
         T::load(context, host).map(|tensor| Self {
             tensor,
             shape: PhantomData,
@@ -585,15 +586,14 @@ where
 
 /// A parameter from a function of its host value, held as its tensor is: only a tensor that holds
 /// values calls it.
-impl<'f, S: M + 'static, Chips: M + 'static, T>
-    Load<&'f (dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { S }]>, LoadError> + 'f)>
-    for Weight<S, Chips, T>
+impl<'f, S: M + 'static, Chips: M + 'static, E: M, T>
+    Load<&'f (dyn Fn() -> Result<HostTensor<bf16, E>, LoadError> + 'f)> for Weight<S, Chips, T>
 where
-    T: Load<&'f (dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { S }]>, LoadError> + 'f)>,
+    T: Load<&'f (dyn Fn() -> Result<HostTensor<bf16, E>, LoadError> + 'f)>,
 {
     fn load(
         context: &mut Context<'_>,
-        build: &'f (dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { S }]>, LoadError> + 'f),
+        build: &'f (dyn Fn() -> Result<HostTensor<bf16, E>, LoadError> + 'f),
     ) -> Result<Self, LoadError> {
         T::load(context, build).map(|tensor| Self {
             tensor,
@@ -616,5 +616,11 @@ impl<S: M, Chips: M> Clone for Weight<S, Chips> {
     fn clone(&self) -> Self {
         // SAFETY: parameters are read-only; the alias names the same cells in the same order.
         Self::new(unsafe { self.tensor.view().alias() })
+    }
+}
+
+impl<S: M, Chips: M, T> Clone for Weight<S, Chips, &T> {
+    fn clone(&self) -> Self {
+        Self::new(self.tensor)
     }
 }

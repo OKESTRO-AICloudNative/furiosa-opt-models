@@ -12,6 +12,7 @@ use crate::Begin;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
+use crate::ops::vector::Silu as _;
 use crate::tensor::form::Projections;
 use crate::tensor::live::Live;
 use crate::{Module, Op};
@@ -208,6 +209,60 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
     }
 }
 
+pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M, Narrow: M>(
+    device: &mut Device,
+    gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
+) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
+    device
+        .main
+        .begin(gate.view())
+        .fetch::<Time, m![O % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time, m![O % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Narrow, m![O % 4]>()
+        .vector_silu()
+        .vector_widen_concat::<Time, m![O % 8]>()
+        .vector_final()
+        .cast::<bf16, m![O % 8 # 16]>()
+        .commit_trim::<m![O % 8]>()
+        .commit()
+}
+
+pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M, Narrow: M>(
+    device: &mut Device,
+    (gate, up): (
+        &DmTensor<bf16, Chips, Cluster, Slice, E>,
+        &DmTensor<bf16, Chips, Cluster, Slice, E>,
+    ),
+    output: &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
+) {
+    let active = silu_dm::<O, Chips, Cluster, Slice, E, Time, Narrow>(device, gate);
+    let up = device
+        .sub
+        .begin(up.view())
+        .fetch::<Time, m![O % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time, m![O % 8]>()
+        .to_vrf::<E>();
+    device
+        .main
+        .begin(active.view())
+        .fetch::<Time, m![O % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time, m![O % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Narrow, m![O % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &up)
+        .vector_widen_concat::<Time, m![O % 8]>()
+        .vector_final()
+        .cast::<bf16, m![O % 8 # 16]>()
+        .commit_trim::<m![O % 8]>()
+        .commit_view(output.view_mut());
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Module;
@@ -242,7 +297,7 @@ mod tests {
         async fn gated_rows_match<R: AxisName>(stride: usize) {
             let _lease = DEVICE.lock().await;
             type I = Intermediate<14336>;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let width = I::SIZE;
             let packed: Vec<bf16> =
                 normalization::tests::random(R::SIZE * 2 * width, 0x2545_f491_4f6c_dd1d)
@@ -283,7 +338,7 @@ mod tests {
             let _lease = DEVICE.lock().await;
             type H = Hidden<5376>;
             type I = Intermediate<14336>;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let random = normalization::tests::random;
             let (hidden, width) = (H::SIZE, I::SIZE);
             let inputs = random(R::SIZE * hidden, 0x2545_f491_4f6c_dd1d);
@@ -354,7 +409,7 @@ mod tests {
         {
             use crate::modules::feedforward::glu::tests::{inputs, oracle, weights};
             let _lease = DEVICE.lock().await;
-            let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let [gate, up, down] = weights(H::SIZE, I::SIZE);
             let up =
                 HostTensor::<bf16, m![{ Symbol<GateUp<I>> }, H]>::from_vec([gate, up].concat())

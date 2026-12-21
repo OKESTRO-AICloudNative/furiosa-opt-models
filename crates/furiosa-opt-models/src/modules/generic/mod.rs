@@ -3,6 +3,7 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 pub use choice::Either;
 pub use collection::{Stacked, View};
 pub use each::Each;
@@ -30,7 +31,7 @@ impl<X, Env> Module<X, Env, &mut ()> for Identity {
 }
 
 /// Returns the first element of an input pair.
-#[derive(Clone, Default, DeviceSend, Load)]
+#[derive(Clone, Default, DeviceSend, Load, Residency)]
 pub struct First;
 
 impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for First {
@@ -173,7 +174,7 @@ mod tests {
     #[test]
     fn threads_each_childs_state() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let pair = (Step, Identity);
         let mut state = (vec![10], ());
         assert_eq!(pair.forward(device, (), &mut state, (1, 7)), (11, 7));
@@ -185,7 +186,7 @@ mod tests {
     #[test]
     fn routes_destinations_in_the_input() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut output = 0;
         let mut state = (Vec::new(), ());
         let (sum, written) = (Step, Write).forward(device, (), &mut state, (3, (5, &mut output)));

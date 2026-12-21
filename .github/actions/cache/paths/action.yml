@@ -1,0 +1,14 @@
+name: paths
+description: Export shared local cache directories for pinned toolchains, Python, and checkpoints.
+
+runs:
+  using: composite
+  steps:
+    - name: Export cache paths
+      shell: bash
+      run: |
+        {
+          echo XDG_CACHE_HOME=/root/.cache
+          echo HF_HOME=/root/.cache/huggingface
+          echo UV_PYTHON_INSTALL_DIR=/root/.cache/furiosa-opt-models/python
+        } >> "$GITHUB_ENV"

@@ -1,11 +1,13 @@
 //! Row grouping and explicit copies between device tensor mappings.
 
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
 use super::axis::Lanes;
+use super::live::BlockPrefix;
 use crate::Module;
 
 pub(crate) type BroadcastClusters = m![1 # 2];
@@ -90,7 +92,7 @@ impl<
 }
 
 /// Reinterpret contiguous axes as Output: by value shares storage, by reference copies HBM.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
 pub struct Reshape<Output>(PhantomData<Output>);
 
 impl<Output> Default for Reshape<Output> {
@@ -113,6 +115,34 @@ impl<D: Scalar, Chips: M, Input: M, Output: M, Env> Module<HbmTensor<D, Chips, I
     ) -> Self::Output {
         // SAFETY: only contiguous element coordinates change; reshape checks the size.
         unsafe { input.reshape() }
+    }
+}
+
+impl<
+    D: Scalar,
+    Chips: M,
+    R: AxisName,
+    T: AxisName,
+    O: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    Env,
+> Module<BlockPrefix<HbmTensor<D, Chips, m![R, O]>, R, T>, Env, &mut ()>
+    for Reshape<m![Heads, Head]>
+{
+    type Output = BlockPrefix<HbmTensor<D, Chips, m![R, Heads, Head]>, R, T>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Env,
+        _: &mut (),
+        input: BlockPrefix<HbmTensor<D, Chips, m![R, O]>, R, T>,
+    ) -> Self::Output {
+        const { assert!(O::SIZE == Heads::SIZE * Head::SIZE) };
+        let work = input.with(());
+        // SAFETY: O == Heads * Head splits each row's contiguous channels into heads.
+        work.with(unsafe { input.into_value().reshape() })
     }
 }
 

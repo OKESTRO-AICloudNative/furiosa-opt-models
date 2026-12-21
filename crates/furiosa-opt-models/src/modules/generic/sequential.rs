@@ -2,10 +2,12 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Applies A, then passes its output by value to B.
-#[derive(Clone, Copy, DeviceSend, Load)]
+#[derive(Clone, Copy, DeviceSend, Load, Residency)]
+#[residency(children(A, B))]
 pub struct Sequential<A, B>(pub A, pub B);
 
 // --8<-- [start:sequential]
@@ -31,7 +33,8 @@ where
 // --8<-- [end:sequential]
 
 /// Applies A, then lends its output to B without transferring ownership.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(A, B))]
 pub struct Then<A, B>(pub A, pub B);
 
 impl<A, B> Then<A, B> {
@@ -93,7 +96,7 @@ mod tests {
     #[test]
     fn preserves_composition_order() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         let graph = Sequential((Scale(2), Scale(3)), (Identity, Scale(5)));
         let state = &mut (((), ()), ((), ()));
@@ -106,7 +109,7 @@ mod tests {
     #[test]
     fn threads_each_childs_state() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let chain = Sequential(Step, Sequential(Identity, Step));
         let mut state = (Vec::new(), ((), Vec::new()));
         assert_eq!(chain.forward(device, (), &mut state, 1), 1);
@@ -119,7 +122,7 @@ mod tests {
     #[test]
     fn routes_destinations_in_the_input() {
         let _lease = DEVICE.blocking_lock();
-        let device = &mut Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut output = 0;
         let written =
             Sequential(Identity, Write).forward(device, (), &mut ((), ()), (9, &mut output));

@@ -7,8 +7,10 @@ use crate::ops::index::packed::{Modality, Table, Timestep};
 use crate::ops::linear::kernel;
 use crate::ops::normalization::Shift;
 use crate::ops::pointwise::activation::Silu;
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::{self, Shard};
 use furiosa_opt_std::prelude::*;
+use rayon::prelude::*;
 use safetensors::Dtype;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -26,7 +28,8 @@ impl<W: AxisName> AxisName for ShiftScale<W> {
 
 /// The final norm's `(shift, scale)` of timestep `TIMESTEP` (video 0, audio 1): `bf16(silu(t))`
 /// projected with an FP32 bias by `weight` and `bias`, rounded once, the shift features first.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(T, B))]
 #[load(tree)]
 pub struct HeadModulation<
     In: AxisName,
@@ -183,7 +186,8 @@ type Tables<W, Chips = m![1]> = ((Table<W, Chips>, Table<W, Chips>), Table<W, Ch
 
 /// A layer's modulation tables, `bf16(silu(t))` projected by `weight` with an FP32 `bias`: feature
 /// `modality * 6W + chunk * W + j` lies in table `chunk`, row `timestep * 3 + modality`.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(T, B))]
 #[load(tree)]
 pub struct Projection<
     In: AxisName,
@@ -290,17 +294,32 @@ impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B>
     /// The values of a stored tensor of every modality's and chunk's `W` features, `row` values a
     /// feature, as the chips hold them: chip `c` the `c`-th part of each chunk's features when a
     /// chip holds a part (`L` narrower than `W`), every feature on every chip otherwise.
-    fn shares<V: Copy>(stored: &[V], row: usize) -> Vec<V> {
-        const { assert!(L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE) };
-        let first = |chip: usize| match L::SIZE == W::SIZE {
-            true => 0,
-            false => chip * L::SIZE * row,
-        };
-        let chunks = |chip| {
-            let chunks = stored.chunks_exact(W::SIZE * row);
-            chunks.flat_map(move |chunk| &chunk[first(chip)..][..L::SIZE * row])
-        };
-        (0..Chips::SIZE).flat_map(chunks).copied().collect()
+    fn shares<V: Copy + Default + Send + Sync>(stored: &[V], row: usize) -> Vec<V> {
+        const {
+            assert!(
+                W::SIZE > 0
+                    && L::SIZE > 0
+                    && (L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE)
+            );
+        }
+        let part = L::SIZE * row;
+        let chip_len = stored.chunks_exact(W::SIZE * row).len() * part;
+        let mut out = vec![V::default(); Chips::SIZE * chip_len];
+        if chip_len == 0 {
+            return out;
+        }
+        out.par_chunks_exact_mut(chip_len)
+            .enumerate()
+            .for_each(|(chip, dst)| {
+                let start = if L::SIZE == W::SIZE { 0 } else { chip * part };
+                for (src, to) in stored
+                    .chunks_exact(W::SIZE * row)
+                    .zip(dst.chunks_exact_mut(part))
+                {
+                    to.copy_from_slice(&src[start..][..part]);
+                }
+            });
+        out
     }
 
     /// The BF16 weight at the context's name: its name, dtype and shape checked now, its chips'
@@ -497,7 +516,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn tables_take_their_modality_chunk() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let (width, inputs) = (Hidden::SIZE, Time::SIZE);
         let outputs = Modulations::<Hidden>::SIZE;
         let time: Vec<f32> = random(Timestep::SIZE * inputs, 0x2545_f491_4f6c_dd1d)
@@ -582,7 +601,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn head_takes_its_timestep_row() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let (width, inputs) = (Hidden::SIZE, Time::SIZE);
         let time: Vec<f32> = random(Timestep::SIZE * inputs, 0x2545_f491_4f6c_dd1d)
             .iter()
