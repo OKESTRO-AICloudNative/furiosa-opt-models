@@ -107,6 +107,12 @@
       "measured_as": "Qwen/Qwen3-8B"
     },
     {
+      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
+      "architecture": "Qwen3ForSequenceClassification", "task": "classification",
+      "doc": "qwen3-reranker", "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7",
+      "measured_as": "Qwen/Qwen3-0.6B"
+    },
+    {
       "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3.1-8b-fp8", "revision": "442e7f522277df12f53d63e8384087af31fbfc4b",
       "forward": "llama31_8b_fp8_forward",
@@ -140,10 +146,6 @@
     {
       "id": "unsloth/gemma-4-12b-it-NVFP4",
       "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
-    },
-    {
-      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
-      "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7"
     },
     {
       "id": "Qwen/Qwen3-Reranker-0.6B",
