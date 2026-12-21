@@ -461,6 +461,7 @@ impl Decoder {
         load::read_quantized(checkpoint, options.quantization, |checkpoint| {
             let (architecture, implementations) =
                 load::resolve_architecture(checkpoint, options.architecture)?;
+            let precision = load::precision(checkpoint, false)?;
             let (implementation, scope) =
                 Implementation::choose_decoder(architecture, implementations, checkpoint)?;
             let chips = implementation.chips();
@@ -496,7 +497,7 @@ impl Decoder {
                 architecture,
                 implementation,
                 scope,
-                precision: load::precision(checkpoint, false),
+                precision,
                 kv_cache: Dtype::BF16,
                 chips,
                 tiling: options.tiling,
