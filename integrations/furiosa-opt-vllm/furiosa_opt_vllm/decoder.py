@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.placement import PE_COUNT
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused, decoder_options
 
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from furiosa_opt_vllm.checkpoint import Location
 
 # Every PE of an RNGD chip.
-PES: Final = range(8)
+PES: Final = range(PE_COUNT)
 
 RELEASED: Final = "no weights are on the device: wake them up, or reload them after a failed reload"
 

@@ -50,8 +50,9 @@ def options(
     quantization: str | None,
 ) -> Options:
     """The engine keyword options for `model_config`'s checkpoint: on `tensor` chips, with the
-    cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base
-    model when SGLang pools a causal checkpoint or as its score head for sequence classification."""
+    cache dtype SGLang spells `dtype`, batch invariant under deterministic inference or speculative
+    decoding, as its base model when SGLang pools a causal checkpoint or as its score head for
+    sequence classification."""
     from sglang.srt.configs.model_config import is_generation_model
     from sglang.srt.layers.modelopt_utils import canonicalize_modelopt_quant_algo
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
@@ -147,7 +148,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     options the platform checked at startup: its causal model to generate with, its base model for
     embeddings, or a sequence score head for classification."""
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+    from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 
     import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import checkout, text
@@ -158,7 +159,10 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     revision = cast("str | None", settings.revision)
     # The platform admitted only cache dtypes it spells for the engine.
     dtype = cast("CacheDtype", settings.kv_cache_dtype)
-    deterministic = cast("bool", get_exec().deterministic.enable_deterministic_inference)
+    # Verifying drafts takes an ordinary step's tiling only from a batch-invariant load.
+    deterministic = cast("bool", get_exec().deterministic.enable_deterministic_inference) or (
+        get_spec().speculative_algorithm is not None
+    )
     overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
     # SGLang's environment accessor returns Any even for string options.
     if cast("str | None", envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.get()) is not None:

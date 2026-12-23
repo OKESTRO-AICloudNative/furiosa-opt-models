@@ -229,12 +229,12 @@ impl Decoder {
         device: &Device,
     ) -> Result<Weights, Error> {
         let inner = py.detach(|| {
-            let mut context = device.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
             self.inner.load(&mut context.device, &checkpoint.0)
         })?;
         Ok(Weights {
             inner,
-            context: device.0.clone(),
+            context: device.shared.clone(),
         })
     }
 
@@ -340,12 +340,12 @@ impl Encoder {
         device: &Device,
     ) -> Result<Weights, Error> {
         let inner = py.detach(|| {
-            let mut context = device.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
             self.inner.load(&mut context.device, &checkpoint.0)
         })?;
         Ok(Weights {
             inner,
-            context: device.0.clone(),
+            context: device.shared.clone(),
         })
     }
 
