@@ -3,9 +3,9 @@
 //! a device, checkpoints, stateless executables (`Decoder`, `Encoder`) and their device `Weights`,
 //! and the requests and cache of a decoder's calls.
 //!
-//! - `Device(placement)` opens chips; every tensor, buffer, cache and weight set on it keeps it
-//!   open. Any thread may use and drop them; the transfers and calls on one device run one at a
-//!   time.
+//! - `Device(placement)` opens chips and retains that placement; every tensor, buffer, cache and
+//!   weight set on it keeps the device open. Any thread may use and drop them; the transfers and
+//!   calls on one device run one at a time.
 //! - `Decoder(checkpoint, ...)` and `Encoder(checkpoint, ...)` select and validate a stateless
 //!   executable from config alone; `load(checkpoint, device)` loads its `Weights` into HBM, and
 //!   each call borrows those weights.

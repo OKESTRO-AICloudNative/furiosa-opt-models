@@ -5,6 +5,7 @@ This conftest provides that scoped entry point while support stays explicitly im
 """
 
 from integrations.vllm_test_support import (  # noqa: F401
+    adapters,
     flags,
     options,
     platform_env,

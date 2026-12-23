@@ -139,6 +139,10 @@
   ],
   "fixtures": [
     {
+      "id": "amd/PARD-Qwen3-0.6B",
+      "revision": "f9f650fbab180c26498817718f0db5cae8f25136"
+    },
+    {
       "id": "MiniMaxAI/MiniMax-H3",
       "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
       "download": ["FL2VA/*.json"]

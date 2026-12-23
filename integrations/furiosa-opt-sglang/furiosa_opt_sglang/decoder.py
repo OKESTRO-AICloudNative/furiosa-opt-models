@@ -1,4 +1,4 @@
-"""A decoder the engine loaded onto a scheduler's chips, and the rows and blocks its calls take.
+"""A decoder the engine loaded onto a physical placement, and the rows and blocks its calls take.
 
 - `Decoder.load` loads a checkpoint's weights for a stateless `engine.Decoder`, whose calls return
   each kept row's greedy token for a causal model, hidden values for a base model or label scores
@@ -18,12 +18,14 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.placement import PE_COUNT
+from furiosa_opt_engine.speculative import cache_blocks_for_memory
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
 
 # Every PE of an RNGD chip.
-PES: Final = range(8)
+PES: Final = range(PE_COUNT)
 
 RELEASED: Final = "SGLang's memory saver released the device memory this call reads: resume it"
 
@@ -111,6 +113,6 @@ class Decoder:
     def blocks(self, memory: int, *others: Decoder) -> int:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number
         their blocks alike, within the I32 byte offsets a layer addresses its blocks by."""
-        decoders = (self, *others)
-        page = sum(decoder.pool.bytes * len(decoder.layers) for decoder in decoders)
-        return min(max(0, memory) // page, *(2**31 // decoder.pool.bytes for decoder in decoders))
+        return cache_blocks_for_memory(
+            memory, *(decoder.model.cache for decoder in (self, *others))
+        )

@@ -1,8 +1,8 @@
 //! One H3 pipeline and component views retaining that same owner and device context.
 
 use super::Checkpoint;
+use crate::Error;
 use crate::tensor::{Device, HostTensor};
-use crate::{Error, Shared};
 use furiosa_opt_engine::diffusion::minimax_h3 as engine;
 use furiosa_opt_engine::residency::{SharedDevice, block_on};
 use furiosa_opt_models::tensor::memory::Dtype;
@@ -85,7 +85,7 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
 fn object(
     py: Python<'_>,
     pipeline: Arc<engine::Pipeline>,
-    context: Shared,
+    device: Device,
 ) -> PyResult<Py<Pipeline>> {
     Py::new(
         py,
@@ -93,7 +93,7 @@ fn object(
             Pipeline,
             Component {
                 pipeline,
-                context,
+                device,
                 callers: Arc::default(),
             },
         ),
@@ -106,7 +106,7 @@ fn object(
 #[derive(Clone)]
 pub(super) struct Component {
     pipeline: Arc<engine::Pipeline>,
-    context: Shared,
+    device: Device,
     callers: Arc<Mutex<HashSet<ThreadId>>>,
 }
 
@@ -183,13 +183,13 @@ impl Component {
     /// The original device; every view retains it even after the pipeline object is dropped.
     #[getter]
     fn device(&self) -> Device {
-        Device(self.context.clone())
+        self.device.clone()
     }
 
     /// Return this view on the device it already owns.
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
     fn to_hbm<'py>(slf: Bound<'py, Self>, device: &Device) -> PyResult<Bound<'py, Self>> {
-        if !Arc::ptr_eq(&slf.borrow().context, &device.0) {
+        if !Arc::ptr_eq(&slf.borrow().device.shared, &device.shared) {
             return Err(PyNotImplementedError::new_err(
                 "these weights stay on the device they loaded onto",
             ));
@@ -266,10 +266,10 @@ impl Pipeline {
         checkpoint: &Checkpoint,
         device: &Device,
     ) -> Result<Py<Pipeline>, Error> {
-        let shared = py.detach(|| SharedDevice::bind(device.0.clone()));
+        let shared = py.detach(|| SharedDevice::bind(device.shared.clone()));
         let prepared = py.detach(|| engine::Prepared::load(&checkpoint.0, shared.placement()))?;
         let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
-        Ok(object(py, pipeline, device.0.clone())?)
+        Ok(object(py, pipeline, device.clone())?)
     }
 
     #[getter]

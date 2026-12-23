@@ -412,7 +412,7 @@ impl Cache {
         device: &Device,
         blocks: usize,
     ) -> Result<Self, Error> {
-        let context = &device.0;
+        let context = &device.shared;
         let device = &Context::lock(context, py).device;
         Ok(Self {
             inner: decoder::Cache::new(device, &spec.inner, blocks)?,
@@ -506,12 +506,12 @@ impl Adapter {
         checkpoint: &Checkpoint,
     ) -> Result<Self, Error> {
         let inner = py.detach(|| {
-            let mut context = device.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
             (spec.load)(&checkpoint.0, &mut context.device)
         })?;
         Ok(Self {
             inner,
-            context: device.0.clone(),
+            context: device.shared.clone(),
         })
     }
 }
